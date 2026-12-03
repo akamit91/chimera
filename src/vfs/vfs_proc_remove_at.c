@@ -21,7 +21,7 @@
 #include "common/macros.h"
 
 static void
-chimera_vfs_remove_at_complete(struct chimera_vfs_request *request)
+chimera_vfs_remove_at_finish(struct chimera_vfs_request *request)
 {
     struct chimera_vfs_thread       *thread     = request->thread;
     struct chimera_vfs_attr_cache   *attr_cache = thread->vfs->vfs_attr_cache;
@@ -172,6 +172,49 @@ chimera_vfs_remove_at_complete(struct chimera_vfs_request *request)
              request->proto_private_data);
 
     chimera_vfs_request_free(request->thread, request);
+} /* chimera_vfs_remove_at_finish */
+
+/* Continuation after the non-atomic reply-checkpoint record has been
+ * persisted to the default KV (best-effort: a failure leaves the remove
+ * applied without its durable record, same trade-off as
+ * chimera_vfs_mkdir_at_ckpt_put_complete). */
+static void
+chimera_vfs_remove_at_ckpt_put_complete(
+    enum chimera_vfs_error error_code,
+    void                  *private_data)
+{
+    struct chimera_vfs_request *request = private_data;
+
+    if (error_code != CHIMERA_VFS_OK) {
+        chimera_vfs_error("remove_at: failed to persist reply checkpoint to default KV: %d",
+                          error_code);
+    }
+
+    chimera_vfs_remove_at_finish(request);
+} /* chimera_vfs_remove_at_ckpt_put_complete */
+
+static void
+chimera_vfs_remove_at_complete(struct chimera_vfs_request *request)
+{
+    struct chimera_vfs_reply_ckpt *ckpt = request->remove_at.reply_ckpt;
+
+    /* Backends that persist the reply checkpoint atomically with the remove
+     * (CAP_ATOMIC_REPLY_CKPT) have already stored it as part of the op. For
+     * backends without that capability, the VFS core persists the record to
+     * the default KV instead -- a separate, non-atomic put, matching
+     * chimera_vfs_can_persist_reply_ckpt()'s promise that either path makes
+     * persistence possible. */
+    if (request->status == CHIMERA_VFS_OK && ckpt &&
+        !(request->module->capabilities & CHIMERA_VFS_CAP_ATOMIC_REPLY_CKPT) &&
+        request->thread->vfs->kv_module) {
+
+        chimera_vfs_put_key(request->thread, ckpt->key, ckpt->key_len,
+                            ckpt->value, ckpt->value_len,
+                            chimera_vfs_remove_at_ckpt_put_complete, request);
+        return;
+    }
+
+    chimera_vfs_remove_at_finish(request);
 } /* chimera_vfs_remove_at_complete */
 
 static void
@@ -188,6 +231,7 @@ chimera_vfs_remove_at_dispatch(
     uint64_t                         pre_attr_mask,
     uint64_t                         post_attr_mask,
     const uint8_t                   *parent_lease_skip,
+    struct chimera_vfs_reply_ckpt    *reply_ckpt,
     chimera_vfs_remove_at_callback_t callback,
     void                            *private_data)
 {
@@ -202,6 +246,7 @@ chimera_vfs_remove_at_dispatch(
 
     request->opcode              = CHIMERA_VFS_OP_REMOVE_AT;
     request->complete            = chimera_vfs_remove_at_complete;
+    request->remove_at.reply_ckpt = reply_ckpt;
     request->remove_at.handle    = handle;
     request->remove_at.name      = name;
     request->remove_at.namelen   = namelen;
@@ -264,6 +309,7 @@ struct chimera_vfs_remove_at_gate {
     uint64_t                         post_attr_mask;
     uint8_t                          parent_lease_skip[16];
     uint8_t                          parent_lease_skip_valid;
+    struct chimera_vfs_reply_ckpt    *reply_ckpt;
     chimera_vfs_remove_at_callback_t callback;
     void                            *private_data;
     /* Storage for a child FH resolved by name (sticky-dir owner check) when
@@ -371,6 +417,7 @@ chimera_vfs_remove_at_gate_complete(
                                    gate->post_attr_mask,
                                    gate->parent_lease_skip_valid ?
                                    gate->parent_lease_skip : NULL,
+                                   gate->reply_ckpt,
                                    gate->callback,
                                    gate->private_data);
     chimera_vfs_gate_scratch_free(gate->thread, gate);
@@ -404,6 +451,7 @@ chimera_vfs_remove_at_common(
     uint64_t                         pre_attr_mask,
     uint64_t                         post_attr_mask,
     const uint8_t                   *parent_lease_skip,
+    struct chimera_vfs_reply_ckpt    *reply_ckpt,
     chimera_vfs_remove_at_callback_t callback,
     void                            *private_data)
 {
@@ -458,6 +506,7 @@ chimera_vfs_remove_at_common(
         } else {
             gate->parent_lease_skip_valid = 0;
         }
+        gate->reply_ckpt   = reply_ckpt;
         gate->callback     = callback;
         gate->private_data = private_data;
 
@@ -481,7 +530,7 @@ chimera_vfs_remove_at_common(
                                    child_fh, child_fh_len, match_child_fh,
                                    flags, pre_attr_mask,
                                    post_attr_mask, parent_lease_skip,
-                                   callback, private_data);
+                                   reply_ckpt, callback, private_data);
 } /* chimera_vfs_remove_at_common */
 
 /*
@@ -503,6 +552,7 @@ struct chimera_vfs_remove_recall_ctx {
     uint64_t                         pre_attr_mask;
     uint64_t                         post_attr_mask;
     const uint8_t                   *parent_lease_skip;
+    struct chimera_vfs_reply_ckpt    *reply_ckpt;
     chimera_vfs_remove_at_callback_t callback;
     void                            *private_data;
     uint8_t                          child_fh[CHIMERA_VFS_FH_SIZE];
@@ -535,18 +585,17 @@ chimera_vfs_remove_recall_lookup_complete(
                                  ctx->name, ctx->namelen, child_fh, child_fh_len,
                                  0 /* match_child_fh */, ctx->flags,
                                  ctx->pre_attr_mask, ctx->post_attr_mask,
-                                 ctx->parent_lease_skip, ctx->callback,
-                                 ctx->private_data);
+                                 ctx->parent_lease_skip, ctx->reply_ckpt,
+                                 ctx->callback, ctx->private_data);
     chimera_vfs_gate_scratch_free(ctx->thread, ctx);
 } /* chimera_vfs_remove_recall_lookup_complete */
 
-/* Remove a name in a directory (unconditional by-name unlink).  child_fh, when
- * supplied, is used for delegation/oplock recall and change-notify, NOT to guard
- * the unlink.  When it is NOT supplied and a caching protocol is enabled, the
- * VFS resolves it first (above) so a cross-protocol holder is recalled before
- * the unlink. */
-SYMBOL_EXPORT void
-chimera_vfs_remove_at(
+/* Shared implementation behind both public entry points below; reply_ckpt is
+ * NULL from chimera_vfs_remove_at() and non-NULL only from
+ * chimera_vfs_remove_at_rc() -- same split as chimera_vfs_mkdir_at /
+ * chimera_vfs_mkdir_at_rc. */
+static void
+chimera_vfs_remove_at_impl(
     struct chimera_vfs_thread       *thread,
     const struct chimera_vfs_cred   *cred,
     struct chimera_vfs_open_handle  *handle,
@@ -558,6 +607,7 @@ chimera_vfs_remove_at(
     uint64_t                         pre_attr_mask,
     uint64_t                         post_attr_mask,
     const uint8_t                   *parent_lease_skip,
+    struct chimera_vfs_reply_ckpt    *reply_ckpt,
     chimera_vfs_remove_at_callback_t callback,
     void                            *private_data)
 {
@@ -581,6 +631,7 @@ chimera_vfs_remove_at(
         ctx->pre_attr_mask     = pre_attr_mask;
         ctx->post_attr_mask    = post_attr_mask;
         ctx->parent_lease_skip = parent_lease_skip;
+        ctx->reply_ckpt        = reply_ckpt;
         ctx->callback          = callback;
         ctx->private_data      = private_data;
         ctx->child_fh_len      = 0;
@@ -594,8 +645,61 @@ chimera_vfs_remove_at(
     chimera_vfs_remove_at_common(thread, cred, handle, name, namelen,
                                  child_fh, child_fh_len, 0 /* match_child_fh */,
                                  flags, pre_attr_mask, post_attr_mask, parent_lease_skip,
-                                 callback, private_data);
+                                 reply_ckpt, callback, private_data);
+} /* chimera_vfs_remove_at_impl */
+
+/* Remove a name in a directory (unconditional by-name unlink).  child_fh, when
+ * supplied, is used for delegation/oplock recall and change-notify, NOT to guard
+ * the unlink.  When it is NOT supplied and a caching protocol is enabled, the
+ * VFS resolves it first (above) so a cross-protocol holder is recalled before
+ * the unlink. */
+SYMBOL_EXPORT void
+chimera_vfs_remove_at(
+    struct chimera_vfs_thread       *thread,
+    const struct chimera_vfs_cred   *cred,
+    struct chimera_vfs_open_handle  *handle,
+    const char                      *name,
+    int                              namelen,
+    const uint8_t                   *child_fh,
+    int                              child_fh_len,
+    unsigned int                     flags,
+    uint64_t                         pre_attr_mask,
+    uint64_t                         post_attr_mask,
+    const uint8_t                   *parent_lease_skip,
+    chimera_vfs_remove_at_callback_t callback,
+    void                            *private_data)
+{
+    chimera_vfs_remove_at_impl(thread, cred, handle, name, namelen,
+                              child_fh, child_fh_len, flags,
+                              pre_attr_mask, post_attr_mask, parent_lease_skip,
+                              NULL, callback, private_data);
 } /* chimera_vfs_remove_at */
+
+/* reply_ckpt is optional: non-NULL asks a backend advertising
+ * CHIMERA_VFS_CAP_ATOMIC_REPLY_CKPT to persist the key/value record in the
+ * same commit as the remove; ignored by backends without the capability. */
+SYMBOL_EXPORT void
+chimera_vfs_remove_at_rc(
+    struct chimera_vfs_thread       *thread,
+    const struct chimera_vfs_cred   *cred,
+    struct chimera_vfs_open_handle  *handle,
+    const char                      *name,
+    int                              namelen,
+    const uint8_t                   *child_fh,
+    int                              child_fh_len,
+    unsigned int                     flags,
+    uint64_t                         pre_attr_mask,
+    uint64_t                         post_attr_mask,
+    const uint8_t                   *parent_lease_skip,
+    struct chimera_vfs_reply_ckpt    *reply_ckpt,
+    chimera_vfs_remove_at_callback_t callback,
+    void                            *private_data)
+{
+    chimera_vfs_remove_at_impl(thread, cred, handle, name, namelen,
+                              child_fh, child_fh_len, flags,
+                              pre_attr_mask, post_attr_mask, parent_lease_skip,
+                              reply_ckpt, callback, private_data);
+} /* chimera_vfs_remove_at_rc */
 
 /* Inode-scoped variant: only unlink the name while it STILL resolves to
  * child_fh.  If the original object was removed and a different one created at
@@ -622,5 +726,5 @@ chimera_vfs_remove_at_match_fh(
     chimera_vfs_remove_at_common(thread, cred, handle, name, namelen,
                                  child_fh, child_fh_len, 1 /* match_child_fh */,
                                  0 /* flags */, pre_attr_mask, post_attr_mask, parent_lease_skip,
-                                 callback, private_data);
+                                 NULL, callback, private_data);
 } /* chimera_vfs_remove_at_match_fh */

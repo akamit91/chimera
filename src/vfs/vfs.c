@@ -1082,6 +1082,25 @@ chimera_vfs_can_persist_handle_state(
     return thread->vfs->kv_module != NULL;
 } /* chimera_vfs_can_persist_handle_state */
 
+SYMBOL_EXPORT int
+chimera_vfs_can_persist_reply_ckpt(
+    struct chimera_vfs_thread      *thread,
+    struct chimera_vfs_open_handle *handle)
+{
+    if (!handle || !handle->vfs_module) {
+        return 0;
+    }
+
+    /* Either the backend persists the reply checkpoint atomically with the
+     * op, or the VFS core can persist it to the default KV on the backend's
+     * behalf. */
+    if (handle->vfs_module->capabilities & CHIMERA_VFS_CAP_ATOMIC_REPLY_CKPT) {
+        return 1;
+    }
+
+    return thread->vfs->kv_module != NULL;
+} /* chimera_vfs_can_persist_reply_ckpt */
+
 /* Capabilities of the backend module owning fh, or 0 if no mount matches.
  * Lets callers without an open handle (e.g. the NFS attribute marshaller)
  * learn a file's backend pNFS capabilities. */

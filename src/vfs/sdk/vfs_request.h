@@ -53,6 +53,7 @@ struct chimera_vfs_mount;
 struct chimera_vfs_file_state;
 struct chimera_vfs_find_result;
 struct chimera_vfs_handle_state;
+struct chimera_vfs_reply_ckpt;
 
 /* FSSTAT values used with builtin backends until statvfs tracking is implemented */
 #define CHIMERA_VFS_SYNTHETIC_FS_BYTES   ((uint64_t) 100 * 1024 * 1024 * 1024)
@@ -826,6 +827,10 @@ struct chimera_vfs_request {
             int                             parent_fh_len;
             uint8_t                         child_fh[CHIMERA_VFS_FH_SIZE];
             int                             child_fh_len;
+            /* Optional: opaque reply checkpoint to persist atomically with
+             * this op's commit, honored only by modules advertising
+             * CAP_ATOMIC_REPLY_CKPT. */
+            struct chimera_vfs_reply_ckpt  *reply_ckpt;
         } remove;
 
         struct {
@@ -1031,6 +1036,10 @@ struct chimera_vfs_request {
             uint32_t                        name_len;
             uint64_t                        name_hash;
             struct chimera_vfs_attrs       *set_attr;
+            /* Optional: opaque reply checkpoint to persist atomically with
+             * this op's commit, honored only by modules advertising
+             * CAP_ATOMIC_REPLY_CKPT. */
+            struct chimera_vfs_reply_ckpt  *reply_ckpt;
             struct chimera_vfs_attrs        r_attr;
             struct chimera_vfs_attrs        r_dir_pre_attr;
             struct chimera_vfs_attrs        r_dir_post_attr;
@@ -1042,6 +1051,10 @@ struct chimera_vfs_request {
             uint32_t                        name_len;
             uint64_t                        name_hash;
             struct chimera_vfs_attrs       *set_attr;
+            /* Optional: opaque reply checkpoint to persist atomically with
+             * this op's commit, honored only by modules advertising
+             * CAP_ATOMIC_REPLY_CKPT. */
+            struct chimera_vfs_reply_ckpt  *reply_ckpt;
             struct chimera_vfs_attrs        r_attr;
             struct chimera_vfs_attrs        r_dir_pre_attr;
             struct chimera_vfs_attrs        r_dir_post_attr;
@@ -1184,6 +1197,10 @@ struct chimera_vfs_request {
              * FILE_REMOVED break on the parent.  NULL caller = break all. */
             uint8_t                         parent_lease_skip[16];
             uint8_t                         parent_lease_skip_valid;
+            /* Optional: opaque reply checkpoint to persist atomically with
+             * this op's commit, honored only by modules advertising
+             * CAP_ATOMIC_REPLY_CKPT. */
+            struct chimera_vfs_reply_ckpt  *reply_ckpt;
             struct chimera_vfs_attrs        r_dir_pre_attr;
             struct chimera_vfs_attrs        r_dir_post_attr;
             struct chimera_vfs_attrs        r_removed_attr;
@@ -1252,6 +1269,10 @@ struct chimera_vfs_request {
              * parent.  Copied from the caller (NULL = no skip, break all). */
             uint8_t                  parent_lease_skip[16];
             uint8_t                  parent_lease_skip_valid;
+            /* Optional: opaque reply checkpoint to persist atomically with
+             * this op's commit, honored only by modules advertising
+             * CAP_ATOMIC_REPLY_CKPT. */
+            struct chimera_vfs_reply_ckpt *reply_ckpt;
             struct chimera_vfs_attrs r_attr;
             struct chimera_vfs_attrs r_replaced_attr;
             struct chimera_vfs_attrs r_dir_pre_attr;

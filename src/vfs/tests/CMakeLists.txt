@@ -124,6 +124,14 @@ target_link_libraries(vfs_split_blocking_test chimera_vfs chimera_vfs_memfs_objs
 set_target_properties(vfs_split_blocking_test PROPERTIES ENABLE_EXPORTS ON)
 add_test(chimera/vfs/split_blocking_test vfs_split_blocking_test)
 
+# Same shim arrangement: "replyckpt"/"noreplyckpt" wrap an embedded memfs,
+# proving CHIMERA_VFS_CAP_ATOMIC_REPLY_CKPT / chimera_vfs_mkdir_at_rc()
+# plumbing in isolation (Task 6' Step 4).
+add_executable(vfs_reply_ckpt_test vfs_reply_ckpt_test.c)
+target_link_libraries(vfs_reply_ckpt_test chimera_vfs chimera_vfs_memfs_objs evpl)
+set_target_properties(vfs_reply_ckpt_test PROPERTIES ENABLE_EXPORTS ON)
+add_test(chimera/vfs/reply_ckpt_test vfs_reply_ckpt_test)
+
 add_executable(vfs_clone_range_test vfs_clone_range_test.c)
 target_link_libraries(vfs_clone_range_test chimera_vfs evpl)
 # Pooled request lifetime is outside the sequential protocol models.

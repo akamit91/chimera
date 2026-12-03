@@ -15,7 +15,7 @@
 #include "common/misc.h"
 #include "common/macros.h"
 static void
-chimera_vfs_link_at_complete(struct chimera_vfs_request *request)
+chimera_vfs_link_at_finish(struct chimera_vfs_request *request)
 {
     struct chimera_vfs_thread     *thread     = request->thread;
     struct chimera_vfs_name_cache *name_cache = thread->vfs->vfs_name_cache;
@@ -88,6 +88,43 @@ chimera_vfs_link_at_complete(struct chimera_vfs_request *request)
              request->proto_private_data);
 
     chimera_vfs_request_free(request->thread, request);
+} /* chimera_vfs_link_at_finish */
+
+/* Continuation after the non-atomic reply-checkpoint record has been
+ * persisted to the default KV (best-effort: a failure leaves the link
+ * applied without its durable record, same trade-off as
+ * chimera_vfs_mkdir_at_ckpt_put_complete). */
+static void
+chimera_vfs_link_at_ckpt_put_complete(
+    enum chimera_vfs_error error_code,
+    void                  *private_data)
+{
+    struct chimera_vfs_request *request = private_data;
+
+    if (error_code != CHIMERA_VFS_OK) {
+        chimera_vfs_error("link_at: failed to persist reply checkpoint to default KV: %d",
+                          error_code);
+    }
+
+    chimera_vfs_link_at_finish(request);
+} /* chimera_vfs_link_at_ckpt_put_complete */
+
+static void
+chimera_vfs_link_at_complete(struct chimera_vfs_request *request)
+{
+    struct chimera_vfs_reply_ckpt *ckpt = request->link_at.reply_ckpt;
+
+    if (request->status == CHIMERA_VFS_OK && ckpt &&
+        !(request->module->capabilities & CHIMERA_VFS_CAP_ATOMIC_REPLY_CKPT) &&
+        request->thread->vfs->kv_module) {
+
+        chimera_vfs_put_key(request->thread, ckpt->key, ckpt->key_len,
+                            ckpt->value, ckpt->value_len,
+                            chimera_vfs_link_at_ckpt_put_complete, request);
+        return;
+    }
+
+    chimera_vfs_link_at_finish(request);
 } /* chimera_vfs_link_at_complete */
 
 static void
@@ -106,6 +143,7 @@ chimera_vfs_link_at_dispatch(
     uint64_t                        post_attr_mask,
     const uint8_t                  *parent_lease_skip,
     struct chimera_vfs_open_handle *op_handle,
+    struct chimera_vfs_reply_ckpt  *reply_ckpt,
     chimera_vfs_link_at_callback_t  callback,
     void                           *private_data)
 {
@@ -145,6 +183,7 @@ chimera_vfs_link_at_dispatch(
     request->link_at.r_dir_post_attr.va_req_mask = post_attr_mask | CHIMERA_VFS_ATTR_FH |
         CHIMERA_VFS_ATTR_MASK_CACHEABLE;
     request->link_at.r_dir_post_attr.va_set_mask = 0;
+    request->link_at.reply_ckpt                  = reply_ckpt;
     request->proto_callback                      = callback;
     request->proto_private_data                  = private_data;
 
@@ -176,6 +215,7 @@ struct chimera_vfs_link_at_gate {
     uint8_t                         parent_lease_skip[16];
     uint8_t                         parent_lease_skip_valid;
     struct chimera_vfs_open_handle *op_handle;
+    struct chimera_vfs_reply_ckpt   *reply_ckpt;
     chimera_vfs_link_at_callback_t  callback;
     void                           *private_data;
 };
@@ -202,7 +242,7 @@ chimera_vfs_link_at_gate_complete(
                                  gate->pre_attr_mask, gate->post_attr_mask,
                                  gate->parent_lease_skip_valid ?
                                  gate->parent_lease_skip : NULL,
-                                 gate->op_handle,
+                                 gate->op_handle, gate->reply_ckpt,
                                  gate->callback, gate->private_data);
     chimera_vfs_gate_scratch_free(gate->thread, gate);
 } /* chimera_vfs_link_at_gate_complete */
@@ -221,8 +261,12 @@ chimera_vfs_link_at_toolong(
     callback(status, NULL, NULL, NULL, arg);
 } /* chimera_vfs_link_at_toolong */
 
-SYMBOL_EXPORT void
-chimera_vfs_link_at(
+/* Shared implementation behind both public entry points below; reply_ckpt is
+ * NULL from chimera_vfs_link_at() and non-NULL only from
+ * chimera_vfs_link_at_rc() -- same split as chimera_vfs_mkdir_at /
+ * chimera_vfs_mkdir_at_rc. */
+static void
+chimera_vfs_link_at_impl(
     struct chimera_vfs_thread      *thread,
     const struct chimera_vfs_cred  *cred,
     const void                     *fh,
@@ -237,6 +281,7 @@ chimera_vfs_link_at(
     uint64_t                        post_attr_mask,
     const uint8_t                  *parent_lease_skip,
     struct chimera_vfs_open_handle *op_handle,
+    struct chimera_vfs_reply_ckpt  *reply_ckpt,
     chimera_vfs_link_at_callback_t  callback,
     void                           *private_data)
 {
@@ -292,6 +337,7 @@ chimera_vfs_link_at(
             gate->parent_lease_skip_valid = 0;
         }
         gate->op_handle    = op_handle;
+        gate->reply_ckpt   = reply_ckpt;
         gate->callback     = callback;
         gate->private_data = private_data;
 
@@ -305,6 +351,60 @@ chimera_vfs_link_at(
     chimera_vfs_link_at_dispatch(thread, cred, fh, fhlen, dir_fh, dir_fhlen,
                                  name, namelen, replace, attr_mask,
                                  pre_attr_mask, post_attr_mask,
-                                 parent_lease_skip, op_handle, callback,
-                                 private_data);
+                                 parent_lease_skip, op_handle, reply_ckpt,
+                                 callback, private_data);
+} /* chimera_vfs_link_at_impl */
+
+SYMBOL_EXPORT void
+chimera_vfs_link_at(
+    struct chimera_vfs_thread      *thread,
+    const struct chimera_vfs_cred  *cred,
+    const void                     *fh,
+    int                             fhlen,
+    const void                     *dir_fh,
+    int                             dir_fhlen,
+    const char                     *name,
+    int                             namelen,
+    unsigned int                    replace,
+    uint64_t                        attr_mask,
+    uint64_t                        pre_attr_mask,
+    uint64_t                        post_attr_mask,
+    const uint8_t                  *parent_lease_skip,
+    struct chimera_vfs_open_handle *op_handle,
+    chimera_vfs_link_at_callback_t  callback,
+    void                           *private_data)
+{
+    chimera_vfs_link_at_impl(thread, cred, fh, fhlen, dir_fh, dir_fhlen,
+                            name, namelen, replace, attr_mask, pre_attr_mask,
+                            post_attr_mask, parent_lease_skip, op_handle,
+                            NULL, callback, private_data);
 } /* chimera_vfs_link_at */
+
+/* reply_ckpt is optional: non-NULL asks a backend advertising
+ * CHIMERA_VFS_CAP_ATOMIC_REPLY_CKPT to persist the key/value record in the
+ * same commit as the link; ignored by backends without the capability. */
+SYMBOL_EXPORT void
+chimera_vfs_link_at_rc(
+    struct chimera_vfs_thread      *thread,
+    const struct chimera_vfs_cred  *cred,
+    const void                     *fh,
+    int                             fhlen,
+    const void                     *dir_fh,
+    int                             dir_fhlen,
+    const char                     *name,
+    int                             namelen,
+    unsigned int                    replace,
+    uint64_t                        attr_mask,
+    uint64_t                        pre_attr_mask,
+    uint64_t                        post_attr_mask,
+    const uint8_t                  *parent_lease_skip,
+    struct chimera_vfs_open_handle *op_handle,
+    struct chimera_vfs_reply_ckpt  *reply_ckpt,
+    chimera_vfs_link_at_callback_t  callback,
+    void                           *private_data)
+{
+    chimera_vfs_link_at_impl(thread, cred, fh, fhlen, dir_fh, dir_fhlen,
+                            name, namelen, replace, attr_mask, pre_attr_mask,
+                            post_attr_mask, parent_lease_skip, op_handle,
+                            reply_ckpt, callback, private_data);
+} /* chimera_vfs_link_at_rc */

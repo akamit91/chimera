@@ -640,6 +640,24 @@ chimera_vfs_mkdir_at(
     chimera_vfs_mkdir_at_callback_t callback,
     void                           *private_data);
 
+/* reply_ckpt is optional: non-NULL asks a backend advertising
+ * CHIMERA_VFS_CAP_ATOMIC_REPLY_CKPT to persist the key/value record in the
+ * same commit as the mkdir; ignored by backends without the capability. */
+SYMBOL_EXPORT void
+chimera_vfs_mkdir_at_rc(
+    struct chimera_vfs_thread      *thread,
+    const struct chimera_vfs_cred  *cred,
+    struct chimera_vfs_open_handle *handle,
+    const char                     *name,
+    int                             namelen,
+    struct chimera_vfs_attrs       *attr,
+    uint64_t                        attr_mask,
+    uint64_t                        pre_attr_mask,
+    uint64_t                        post_attr_mask,
+    struct chimera_vfs_reply_ckpt  *reply_ckpt,
+    chimera_vfs_mkdir_at_callback_t callback,
+    void                           *private_data);
+
 typedef void (*chimera_vfs_mknod_at_callback_t)(
     enum chimera_vfs_error    error_code,
     struct chimera_vfs_attrs *set_attr,
@@ -662,6 +680,24 @@ chimera_vfs_mknod_at(
     chimera_vfs_mknod_at_callback_t callback,
     void                           *private_data);
 
+/* reply_ckpt is optional: non-NULL asks a backend advertising
+ * CHIMERA_VFS_CAP_ATOMIC_REPLY_CKPT to persist the key/value record in the
+ * same commit as the mknod; ignored by backends without the capability. */
+SYMBOL_EXPORT void
+chimera_vfs_mknod_at_rc(
+    struct chimera_vfs_thread      *thread,
+    const struct chimera_vfs_cred  *cred,
+    struct chimera_vfs_open_handle *handle,
+    const char                     *name,
+    int                             namelen,
+    struct chimera_vfs_attrs       *attr,
+    uint64_t                        attr_mask,
+    uint64_t                        pre_attr_mask,
+    uint64_t                        post_attr_mask,
+    struct chimera_vfs_reply_ckpt  *reply_ckpt,
+    chimera_vfs_mknod_at_callback_t callback,
+    void                           *private_data);
+
 typedef void (*chimera_vfs_remove_at_callback_t)(
     enum chimera_vfs_error    error_code,
     struct chimera_vfs_attrs *pre_attr,
@@ -681,6 +717,26 @@ chimera_vfs_remove_at(
     uint64_t                         pre_attr_mask,
     uint64_t                         post_attr_mask,
     const uint8_t                   *parent_lease_skip,
+    chimera_vfs_remove_at_callback_t callback,
+    void                            *private_data);
+
+/* reply_ckpt is optional: non-NULL asks a backend advertising
+ * CHIMERA_VFS_CAP_ATOMIC_REPLY_CKPT to persist the key/value record in the
+ * same commit as the remove; ignored by backends without the capability. */
+SYMBOL_EXPORT void
+chimera_vfs_remove_at_rc(
+    struct chimera_vfs_thread       *thread,
+    const struct chimera_vfs_cred   *cred,
+    struct chimera_vfs_open_handle  *handle,
+    const char                      *name,
+    int                              namelen,
+    const uint8_t                   *child_fh,
+    int                              child_fh_len,
+    unsigned int                     flags,
+    uint64_t                         pre_attr_mask,
+    uint64_t                         post_attr_mask,
+    const uint8_t                   *parent_lease_skip,
+    struct chimera_vfs_reply_ckpt   *reply_ckpt,
     chimera_vfs_remove_at_callback_t callback,
     void                            *private_data);
 
@@ -957,6 +1013,29 @@ chimera_vfs_link_at(
     chimera_vfs_link_at_callback_t  callback,
     void                           *private_data);
 
+/* reply_ckpt is optional: non-NULL asks a backend advertising
+ * CHIMERA_VFS_CAP_ATOMIC_REPLY_CKPT to persist the key/value record in the
+ * same commit as the link; ignored by backends without the capability. */
+SYMBOL_EXPORT void
+chimera_vfs_link_at_rc(
+    struct chimera_vfs_thread      *thread,
+    const struct chimera_vfs_cred  *cred,
+    const void                     *fh,
+    int                             fhlen,
+    const void                     *dir_fh,
+    int                             dir_fhlen,
+    const char                     *name,
+    int                             namelen,
+    unsigned int                    replace,
+    uint64_t                        attr_mask,
+    uint64_t                        pre_attr_mask,
+    uint64_t                        post_attr_mask,
+    const uint8_t                  *parent_lease_skip,
+    struct chimera_vfs_open_handle *op_handle,
+    struct chimera_vfs_reply_ckpt  *reply_ckpt,
+    chimera_vfs_link_at_callback_t  callback,
+    void                           *private_data);
+
 /* Key-Value Operations */
 
 SYMBOL_EXPORT void
@@ -1027,6 +1106,16 @@ chimera_vfs_get_key(
  * decide whether a durable/persistent open can be granted. */
 SYMBOL_EXPORT int
 chimera_vfs_can_persist_handle_state(
+    struct chimera_vfs_thread      *thread,
+    struct chimera_vfs_open_handle *handle);
+
+/* True if a reply-checkpoint blob can be persisted atomically with a
+ * mutating op on `handle`'s backend: either the backend persists it
+ * atomically (CAP_ATOMIC_REPLY_CKPT) or a default KV module is configured to
+ * hold it.  Used by the NFS server to decide whether a durable session-slot
+ * reply can be offered for a given op. */
+SYMBOL_EXPORT int
+chimera_vfs_can_persist_reply_ckpt(
     struct chimera_vfs_thread      *thread,
     struct chimera_vfs_open_handle *handle);
 

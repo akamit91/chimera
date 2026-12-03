@@ -186,6 +186,33 @@ struct chimera_vfs_handle_state {
     uint32_t    value_len;
 };
 
+/* If set, the module can persist an opaque "reply checkpoint" record
+ * atomically with a mutating op (see struct chimera_vfs_reply_ckpt below):
+ * the record is committed in the same transaction as the op, so a crash
+ * between the op's commit and the caller receiving its reply cannot separate
+ * the two. The VFS layer never interprets key or value. Mirrors
+ * CHIMERA_VFS_CAP_ATOMIC_HANDLE_STATE's write side exactly; retrieval is a
+ * plain chimera_vfs_get_key() on the same key, made by the caller before
+ * issuing the op, same as any other KV-backed record -- there is no special
+ * read path on the op itself. Used by the NFS server to make NFSv4.1
+ * session-slot replies durable across a server restart. A backend without
+ * this cap does not see the reply_ckpt at all; the VFS core instead persists
+ * it to the default KV module on the backend's behalf as a separate,
+ * non-atomic put (same fallback as CHIMERA_VFS_CAP_ATOMIC_HANDLE_STATE) --
+ * see chimera_vfs_can_persist_reply_ckpt(). */
+#define CHIMERA_VFS_CAP_ATOMIC_REPLY_CKPT    (1ULL << 33)
+
+/* Opaque key/value record the caller asks the backend to persist atomically
+ * as part of a mutating op. Stored in the backend's KV namespace, so it can
+ * later be read back with chimera_vfs_get_key, enumerated with
+ * chimera_vfs_search_keys, and removed with chimera_vfs_delete_key. */
+struct chimera_vfs_reply_ckpt {
+    const void *key;
+    uint32_t    key_len;
+    const void *value;
+    uint32_t    value_len;
+};
+
 /* If set, module supports extended attributes via
  * chimera_vfs_get_xattr / set_xattr / list_xattrs / remove_xattr.
  * Surfaced over NFSv4.2 (RFC 8276). Modules that leave this unset
