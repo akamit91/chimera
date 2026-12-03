@@ -4,8 +4,8 @@
 
 /*
  * Proves the CHIMERA_VFS_CAP_ATOMIC_REPLY_CKPT plumbing added on top of
- * chimera_vfs_mkdir_at_rc() in isolation, with no NFS or RED code involved
- * (Task 6' Step 4's "narrowest vertical slice", mkdir_at only).
+ * chimera_vfs_mkdir_at_rc() in isolation, with no NFS head or any external
+ * backend involved (narrowest vertical slice: mkdir_at only).
  *
  * Two shim modules wrap memfs for every op except that they intercept
  * OP_MKDIR_AT's completion:
