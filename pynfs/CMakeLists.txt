@@ -519,4 +519,22 @@ if(CAIRN_ENABLED)
         LABELS "pynfs;pynfs_compound_crash;cairn;nfs4.1"
         TIMEOUT 120
         ENVIRONMENT "PYTHONUNBUFFERED=1")
+
+    # Composition check, not a new checkpoint: CREATE followed by SETATTR in
+    # one COMPOUND. CREATE's own checkpoint (above) already lets a crashed-
+    # and-retried COMPOUND resume past CREATE via a live lookup instead of
+    # re-running mkdir_at; this test crashes one op later
+    # (--crash-op-index=4, right after SETATTR itself commits) to confirm
+    # the COMPOUND then correctly re-runs SETATTR a second time rather than
+    # skipping it, and that doing so is safe with no SETATTR-specific
+    # checkpoint: NFSv4 SETATTR has no relative or incremental attributes,
+    # only fixed-value ones, so re-applying the same attrset converges to
+    # the same end state and the same NFS4_OK reply either way.
+    set(COMPOUND_CREATE_SETATTR_CRASH_CLIENT ${CMAKE_SOURCE_DIR}/src/server/nfs/tests/nfs4_compound_create_setattr_crash_client.py)
+    add_test(NAME chimera/pynfs/compound_crash_create_setattr/cairn_nfs4.1
+        COMMAND bash ${COMPOUND_CRASH_WRAPPER} ${CHIMERA_BINARY} ${PYNFS_DIR} ${COMPOUND_CREATE_SETATTR_CRASH_CLIENT} --crash-op-index=4)
+    set_tests_properties(chimera/pynfs/compound_crash_create_setattr/cairn_nfs4.1 PROPERTIES
+        LABELS "pynfs;pynfs_compound_crash;cairn;nfs4.1"
+        TIMEOUT 120
+        ENVIRONMENT "PYTHONUNBUFFERED=1")
 endif()
