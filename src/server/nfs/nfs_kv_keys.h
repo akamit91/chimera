@@ -120,7 +120,15 @@ enum chimera_kv_record_type {
      * different slot. See chimera_vfs_link_at_rc() and
      * nfs_kv_link_ckpt_key(). */
     CHIMERA_KV_TYPE_NFS4_LINK_CKPT = 0x0D,
-    /* 0x0E .. 0xFE reserved for future global record types */
+    /* Same idempotent-intent pattern, for RENAME: which (source parent fh,
+     * source name, dest parent fh, dest name) this session's slot last
+     * committed a rename for. Its own record type for the same reason
+     * NFS4_LINK_CKPT is not folded into NFS4_CREATE_CKPT/NFS4_REMOVE_CKPT: a
+     * slot's RENAME checkpoint must not collide with a CREATE, REMOVE, or
+     * LINK checkpoint live for the same or a different slot. See
+     * chimera_vfs_rename_at_rc() and nfs_kv_rename_ckpt_key(). */
+    CHIMERA_KV_TYPE_NFS4_RENAME_CKPT = 0x0E,
+    /* 0x0F .. 0xFE reserved for future global record types */
 };
 
 /* Longest normalized client address string an NFSv3 DRC key embeds (IPv6
@@ -335,6 +343,24 @@ nfs_kv_link_ckpt_key(
     nfs_kv_put_le32(buf, &p, slotid);
     return p;
 } /* nfs_kv_link_ckpt_key */
+
+/* Per-slot rename-checkpoint key = [hdr] + sessionid + slotid -- same shape
+ * and lifetime as nfs_kv_create_ckpt_key/nfs_kv_remove_ckpt_key/
+ * nfs_kv_link_ckpt_key, but in CHIMERA_KV_TYPE_NFS4_RENAME_CKPT's own
+ * band. */
+static inline uint32_t
+nfs_kv_rename_ckpt_key(
+    uint8_t       *buf,
+    const uint8_t *sessionid,
+    uint32_t       slotid)
+{
+    uint32_t p = nfs_kv_type_prefix(buf, CHIMERA_KV_TYPE_NFS4_RENAME_CKPT);
+
+    memcpy(buf + p, sessionid, NFS4_SESSIONID_SIZE);
+    p += NFS4_SESSIONID_SIZE;
+    nfs_kv_put_le32(buf, &p, slotid);
+    return p;
+} /* nfs_kv_rename_ckpt_key */
 
 /* The [hdr] + sessionid prefix that selects one session's records (the session
  * metadata record, or that session's whole reply band). */

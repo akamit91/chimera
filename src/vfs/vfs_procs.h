@@ -987,6 +987,32 @@ chimera_vfs_rename_at(
     chimera_vfs_rename_at_callback_t callback,
     void                            *private_data);
 
+/* reply_ckpt is optional: non-NULL asks a backend advertising
+ * CHIMERA_VFS_CAP_ATOMIC_REPLY_CKPT to persist the key/value record in the
+ * same commit as the rename; ignored by backends without the capability. */
+SYMBOL_EXPORT void
+chimera_vfs_rename_at_rc(
+    struct chimera_vfs_thread       *thread,
+    const struct chimera_vfs_cred   *cred,
+    const void                      *fh,
+    int                              fhlen,
+    const char                      *name,
+    int                              namelen,
+    const void                      *new_fh,
+    int                              new_fhlen,
+    const char                      *new_name,
+    int                              new_namelen,
+    const uint8_t                   *target_fh,
+    int                              target_fh_len,
+    unsigned int                     flags,
+    uint64_t                         pre_attr_mask,
+    uint64_t                         post_attr_mask,
+    const uint8_t                   *parent_lease_skip,
+    struct chimera_vfs_open_handle  *op_handle,
+    struct chimera_vfs_reply_ckpt   *reply_ckpt,
+    chimera_vfs_rename_at_callback_t callback,
+    void                            *private_data);
+
 typedef void (*chimera_vfs_link_at_callback_t)(
     enum chimera_vfs_error    error_code,
     struct chimera_vfs_attrs *r_attr,

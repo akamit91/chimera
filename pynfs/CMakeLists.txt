@@ -537,4 +537,22 @@ if(CAIRN_ENABLED)
         LABELS "pynfs;pynfs_compound_crash;cairn;nfs4.1"
         TIMEOUT 120
         ENVIRONMENT "PYTHONUNBUFFERED=1")
+
+    # Same regression, generalized to RENAME (nfs4_proc_rename.c): a rename's
+    # commit is threaded into its own durable, idempotent per-op checkpoint
+    # (CHIMERA_KV_TYPE_NFS4_RENAME_CKPT), so the retry answers NFS4_OK rather
+    # than re-running rename_at and getting NFS4ERR_NOENT (the source name no
+    # longer exists after a successful rename). Needs --with-setup (RENAME
+    # acts on a pre-existing source object, like REMOVE/LINK) and
+    # --crash-op-index=4: RENAME's COMPOUND needs a PUTFH/SAVEFH/PUTFH dance
+    # (SAVEFH = source dir, CURRENT FH = dest dir) which pushes RENAME itself
+    # one op later than CREATE/REMOVE/mknod's shared index 3, the same shape
+    # LINK needed.
+    set(COMPOUND_RENAME_CRASH_CLIENT ${CMAKE_SOURCE_DIR}/src/server/nfs/tests/nfs4_compound_rename_crash_client.py)
+    add_test(NAME chimera/pynfs/compound_crash_rename/cairn_nfs4.1
+        COMMAND bash ${COMPOUND_CRASH_WRAPPER} ${CHIMERA_BINARY} ${PYNFS_DIR} ${COMPOUND_RENAME_CRASH_CLIENT} --with-setup --crash-op-index=4)
+    set_tests_properties(chimera/pynfs/compound_crash_rename/cairn_nfs4.1 PROPERTIES
+        LABELS "pynfs;pynfs_compound_crash;cairn;nfs4.1"
+        TIMEOUT 120
+        ENVIRONMENT "PYTHONUNBUFFERED=1")
 endif()

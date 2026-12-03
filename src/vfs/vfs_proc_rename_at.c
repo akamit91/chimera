@@ -15,7 +15,7 @@
 #include "common/macros.h"
 
 static void
-chimera_vfs_rename_at_complete(struct chimera_vfs_request *request)
+chimera_vfs_rename_at_finish(struct chimera_vfs_request *request)
 {
     struct chimera_vfs_thread       *thread     = request->thread;
     struct chimera_vfs_name_cache   *name_cache = thread->vfs->vfs_name_cache;
@@ -203,6 +203,43 @@ chimera_vfs_rename_at_complete(struct chimera_vfs_request *request)
              request->proto_private_data);
 
     chimera_vfs_request_free(request->thread, request);
+} /* chimera_vfs_rename_at_finish */
+
+/* Continuation after the non-atomic reply-checkpoint record has been
+ * persisted to the default KV (best-effort: a failure leaves the rename
+ * applied without its durable record, same trade-off as
+ * chimera_vfs_link_at_ckpt_put_complete). */
+static void
+chimera_vfs_rename_at_ckpt_put_complete(
+    enum chimera_vfs_error error_code,
+    void                  *private_data)
+{
+    struct chimera_vfs_request *request = private_data;
+
+    if (error_code != CHIMERA_VFS_OK) {
+        chimera_vfs_error("rename_at: failed to persist reply checkpoint to default KV: %d",
+                          error_code);
+    }
+
+    chimera_vfs_rename_at_finish(request);
+} /* chimera_vfs_rename_at_ckpt_put_complete */
+
+static void
+chimera_vfs_rename_at_complete(struct chimera_vfs_request *request)
+{
+    struct chimera_vfs_reply_ckpt *ckpt = request->rename_at.reply_ckpt;
+
+    if (request->status == CHIMERA_VFS_OK && ckpt &&
+        !(request->module->capabilities & CHIMERA_VFS_CAP_ATOMIC_REPLY_CKPT) &&
+        request->thread->vfs->kv_module) {
+
+        chimera_vfs_put_key(request->thread, ckpt->key, ckpt->key_len,
+                            ckpt->value, ckpt->value_len,
+                            chimera_vfs_rename_at_ckpt_put_complete, request);
+        return;
+    }
+
+    chimera_vfs_rename_at_finish(request);
 } /* chimera_vfs_rename_at_complete */
 
 /*
@@ -346,6 +383,7 @@ chimera_vfs_rename_at_dispatch(
     uint64_t                         post_attr_mask,
     const uint8_t                   *parent_lease_skip,
     struct chimera_vfs_open_handle  *op_handle,
+    struct chimera_vfs_reply_ckpt   *reply_ckpt,
     chimera_vfs_rename_at_callback_t callback,
     void                            *private_data)
 {
@@ -360,6 +398,7 @@ chimera_vfs_rename_at_dispatch(
 
     request->opcode                  = CHIMERA_VFS_OP_RENAME_AT;
     request->complete                = chimera_vfs_rename_at_complete;
+    request->rename_at.reply_ckpt    = reply_ckpt;
     request->rename_at.name          = name;
     request->rename_at.namelen       = namelen;
     request->rename_at.name_hash     = chimera_vfs_hash(name, namelen);
@@ -467,6 +506,7 @@ struct chimera_vfs_rename_at_gate {
     uint8_t                          parent_lease_skip_valid;
     uint8_t                          src_is_dir;
     struct chimera_vfs_open_handle  *op_handle;
+    struct chimera_vfs_reply_ckpt   *reply_ckpt;
     chimera_vfs_rename_at_callback_t callback;
     void                            *private_data;
 };
@@ -498,7 +538,7 @@ chimera_vfs_rename_at_gate_dispatch(struct chimera_vfs_rename_at_gate *gate)
                                    gate->pre_attr_mask, gate->post_attr_mask,
                                    gate->parent_lease_skip_valid ?
                                    gate->parent_lease_skip : NULL,
-                                   gate->op_handle,
+                                   gate->op_handle, gate->reply_ckpt,
                                    gate->callback, gate->private_data);
     chimera_vfs_gate_scratch_free(gate->thread, gate);
 } /* chimera_vfs_rename_at_gate_dispatch */
@@ -705,8 +745,12 @@ chimera_vfs_rename_at_toolong(
     callback(status, NULL, NULL, NULL, NULL, arg);
 } /* chimera_vfs_rename_at_toolong */
 
-SYMBOL_EXPORT void
-chimera_vfs_rename_at(
+/* Shared implementation behind both public entry points below; reply_ckpt is
+ * NULL from chimera_vfs_rename_at() and non-NULL only from
+ * chimera_vfs_rename_at_rc() -- same split as chimera_vfs_mkdir_at /
+ * chimera_vfs_mkdir_at_rc. */
+static void
+chimera_vfs_rename_at_impl(
     struct chimera_vfs_thread       *thread,
     const struct chimera_vfs_cred   *cred,
     const void                      *fh,
@@ -724,6 +768,7 @@ chimera_vfs_rename_at(
     uint64_t                         post_attr_mask,
     const uint8_t                   *parent_lease_skip,
     struct chimera_vfs_open_handle  *op_handle,
+    struct chimera_vfs_reply_ckpt   *reply_ckpt,
     chimera_vfs_rename_at_callback_t callback,
     void                            *private_data)
 {
@@ -811,6 +856,7 @@ chimera_vfs_rename_at(
             gate->parent_lease_skip_valid = 0;
         }
         gate->op_handle         = op_handle;
+        gate->reply_ckpt        = reply_ckpt;
         gate->callback          = callback;
         gate->private_data      = private_data;
         gate->src_child_fh_len  = 0;
@@ -829,5 +875,64 @@ chimera_vfs_rename_at(
                                    new_fh, new_fhlen, new_name, new_namelen,
                                    target_fh, target_fh_len, flags, pre_attr_mask,
                                    post_attr_mask, parent_lease_skip,
-                                   op_handle, callback, private_data);
+                                   op_handle, reply_ckpt, callback, private_data);
+} /* chimera_vfs_rename_at_impl */
+
+SYMBOL_EXPORT void
+chimera_vfs_rename_at(
+    struct chimera_vfs_thread       *thread,
+    const struct chimera_vfs_cred   *cred,
+    const void                      *fh,
+    int                              fhlen,
+    const char                      *name,
+    int                              namelen,
+    const void                      *new_fh,
+    int                              new_fhlen,
+    const char                      *new_name,
+    int                              new_namelen,
+    const uint8_t                   *target_fh,
+    int                              target_fh_len,
+    unsigned int                     flags,
+    uint64_t                         pre_attr_mask,
+    uint64_t                         post_attr_mask,
+    const uint8_t                   *parent_lease_skip,
+    struct chimera_vfs_open_handle  *op_handle,
+    chimera_vfs_rename_at_callback_t callback,
+    void                            *private_data)
+{
+    chimera_vfs_rename_at_impl(thread, cred, fh, fhlen, name, namelen,
+                               new_fh, new_fhlen, new_name, new_namelen,
+                               target_fh, target_fh_len, flags, pre_attr_mask,
+                               post_attr_mask, parent_lease_skip, op_handle,
+                               NULL, callback, private_data);
 } /* chimera_vfs_rename_at */
+
+SYMBOL_EXPORT void
+chimera_vfs_rename_at_rc(
+    struct chimera_vfs_thread       *thread,
+    const struct chimera_vfs_cred   *cred,
+    const void                      *fh,
+    int                              fhlen,
+    const char                      *name,
+    int                              namelen,
+    const void                      *new_fh,
+    int                              new_fhlen,
+    const char                      *new_name,
+    int                              new_namelen,
+    const uint8_t                   *target_fh,
+    int                              target_fh_len,
+    unsigned int                     flags,
+    uint64_t                         pre_attr_mask,
+    uint64_t                         post_attr_mask,
+    const uint8_t                   *parent_lease_skip,
+    struct chimera_vfs_open_handle  *op_handle,
+    struct chimera_vfs_reply_ckpt   *reply_ckpt,
+    chimera_vfs_rename_at_callback_t callback,
+    void                            *private_data)
+{
+    chimera_vfs_rename_at_impl(thread, cred, fh, fhlen, name, namelen,
+                               new_fh, new_fhlen, new_name, new_namelen,
+                               target_fh, target_fh_len, flags, pre_attr_mask,
+                               post_attr_mask, parent_lease_skip, op_handle,
+                               reply_ckpt, callback, private_data);
+} /* chimera_vfs_rename_at_rc */

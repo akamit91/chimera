@@ -1249,6 +1249,10 @@ struct chimera_vfs_request {
              * break on the source/dest parent.  NULL caller = no skip. */
             uint8_t                  parent_lease_skip[16];
             uint8_t                  parent_lease_skip_valid;
+            /* Optional: opaque reply checkpoint to persist atomically with
+             * this op's commit, honored only by modules advertising
+             * CAP_ATOMIC_REPLY_CKPT. */
+            struct chimera_vfs_reply_ckpt *reply_ckpt;
             struct chimera_vfs_attrs r_fromdir_pre_attr;
             struct chimera_vfs_attrs r_fromdir_post_attr;
             struct chimera_vfs_attrs r_todir_pre_attr;
