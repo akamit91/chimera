@@ -451,3 +451,72 @@ if(CAIRN_ENABLED)
         TIMEOUT 240
         ENVIRONMENT "PYTHONUNBUFFERED=1")
 endif()
+
+# Mid-COMPOUND crash/retry: a CREATE commits, the daemon is killed before the
+# COMPOUND's reply is ever produced (CHIMERA_NFS4_TEST_CRASH_AFTER_OP_INDEX,
+# see src/server/nfs/nfs4_procs.h), the daemon restarts over the same
+# persistent KV store (cairn), and the client retries the identical,
+# never-answered COMPOUND on the same session/slot/seqid. Regression test for
+# the persistent-COMPOUND design (plan: Task 6'): CREATE/NF4DIR's commit is
+# threaded into a durable, idempotent per-op checkpoint (nfs4_proc_create.c),
+# separate from the finished-COMPOUND reply cache nfs4_drc.c already
+# persists, so the retry resolves the already-committed create via a live
+# lookup instead of re-running mkdir_at.
+if(CAIRN_ENABLED)
+    set(COMPOUND_CRASH_WRAPPER ${CMAKE_SOURCE_DIR}/scripts/nfs4_compound_crash_test_wrapper.sh)
+    set(COMPOUND_CRASH_CLIENT ${CMAKE_SOURCE_DIR}/src/server/nfs/tests/nfs4_compound_crash_client.py)
+    add_test(NAME chimera/pynfs/compound_crash/cairn_nfs4.1
+        COMMAND bash ${COMPOUND_CRASH_WRAPPER} ${CHIMERA_BINARY} ${PYNFS_DIR} ${COMPOUND_CRASH_CLIENT})
+    set_tests_properties(chimera/pynfs/compound_crash/cairn_nfs4.1 PROPERTIES
+        LABELS "pynfs;pynfs_compound_crash;cairn;nfs4.1"
+        TIMEOUT 120
+        ENVIRONMENT "PYTHONUNBUFFERED=1")
+
+    # Same regression, generalized to REMOVE/unlink (nfs4_proc_remove.c):
+    # REMOVE's commit is threaded into its own durable, idempotent per-op
+    # checkpoint (CHIMERA_KV_TYPE_NFS4_REMOVE_CKPT), so the retry answers
+    # NFS4_OK rather than re-running remove_at and getting NFS4ERR_NOENT.
+    # Reuses the CREATE variant's wrapper script unmodified -- it only
+    # forwards the server binary, pynfs dir, and client script path.
+    set(COMPOUND_REMOVE_CRASH_CLIENT ${CMAKE_SOURCE_DIR}/src/server/nfs/tests/nfs4_compound_remove_crash_client.py)
+    add_test(NAME chimera/pynfs/compound_crash_remove/cairn_nfs4.1
+        COMMAND bash ${COMPOUND_CRASH_WRAPPER} ${CHIMERA_BINARY} ${PYNFS_DIR} ${COMPOUND_REMOVE_CRASH_CLIENT} --with-setup)
+    set_tests_properties(chimera/pynfs/compound_crash_remove/cairn_nfs4.1 PROPERTIES
+        LABELS "pynfs;pynfs_compound_crash;cairn;nfs4.1"
+        TIMEOUT 120
+        ENVIRONMENT "PYTHONUNBUFFERED=1")
+
+    # Same regression, generalized to mknod (NF4BLK/NF4CHR/NF4SOCK/NF4FIFO,
+    # all still CREATE's own objtype switch, not a separate NFS procedure):
+    # a special-file CREATE's commit is threaded into the same
+    # CHIMERA_KV_TYPE_NFS4_CREATE_CKPT intent record NF4DIR already uses (the
+    # recorded (parent fh, name) is independent of which VFS call produced
+    # it), so the retry resolves via a live lookup instead of re-running
+    # mknod_at and getting NFS4ERR_EXIST. Uses NF4FIFO as the representative
+    # case (no extra devdata/linkdata to construct). Reuses the CREATE
+    # variant's two-boot wrapper unmodified -- unlike REMOVE, mknod creates
+    # a genuinely new object, so it needs no pre-existing target to set up.
+    set(COMPOUND_MKNOD_CRASH_CLIENT ${CMAKE_SOURCE_DIR}/src/server/nfs/tests/nfs4_compound_mknod_crash_client.py)
+    add_test(NAME chimera/pynfs/compound_crash_mknod/cairn_nfs4.1
+        COMMAND bash ${COMPOUND_CRASH_WRAPPER} ${CHIMERA_BINARY} ${PYNFS_DIR} ${COMPOUND_MKNOD_CRASH_CLIENT})
+    set_tests_properties(chimera/pynfs/compound_crash_mknod/cairn_nfs4.1 PROPERTIES
+        LABELS "pynfs;pynfs_compound_crash;cairn;nfs4.1"
+        TIMEOUT 120
+        ENVIRONMENT "PYTHONUNBUFFERED=1")
+
+    # Same regression, generalized to LINK (nfs4_proc_link.c): a hard link's
+    # commit is threaded into its own durable, idempotent per-op checkpoint
+    # (CHIMERA_KV_TYPE_NFS4_LINK_CKPT), so the retry answers NFS4_OK rather
+    # than re-running link_at and getting NFS4ERR_EXIST. Needs --with-setup
+    # (LINK acts on a pre-existing source object, like REMOVE) and
+    # --crash-op-index=4: LINK's COMPOUND needs a PUTFH/SAVEFH/PUTFH dance to
+    # set up both its source and destination handles, which pushes LINK
+    # itself one op later than CREATE/REMOVE/mknod's shared index 3.
+    set(COMPOUND_LINK_CRASH_CLIENT ${CMAKE_SOURCE_DIR}/src/server/nfs/tests/nfs4_compound_link_crash_client.py)
+    add_test(NAME chimera/pynfs/compound_crash_link/cairn_nfs4.1
+        COMMAND bash ${COMPOUND_CRASH_WRAPPER} ${CHIMERA_BINARY} ${PYNFS_DIR} ${COMPOUND_LINK_CRASH_CLIENT} --with-setup --crash-op-index=4)
+    set_tests_properties(chimera/pynfs/compound_crash_link/cairn_nfs4.1 PROPERTIES
+        LABELS "pynfs;pynfs_compound_crash;cairn;nfs4.1"
+        TIMEOUT 120
+        ENVIRONMENT "PYTHONUNBUFFERED=1")
+endif()

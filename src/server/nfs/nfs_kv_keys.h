@@ -94,7 +94,33 @@ enum chimera_kv_record_type {
      * they parse cleanly against the shared value magic. */
     CHIMERA_KV_TYPE_NFS_FH_SIGNING = 0x09, /* FH signing keyring (fleet-wide) */
     CHIMERA_KV_TYPE_NFS4_CLIENT    = 0x0A, /* confirmed-client identity (fleet) */
-    /* 0x0B .. 0xFE reserved for future global record types */
+    /* Last create intent committed by a session's slot (by sessionid +
+     * slotid), used to make CREATE idempotent across a crash between a
+     * mutating op's own commit and the COMPOUND reply that would have
+     * announced it -- see chimera_vfs_mkdir_at_rc() and
+     * nfs_kv_create_ckpt_key().  Distinct from CHIMERA_KV_TYPE_NFS4_REPLY:
+     * that band holds a finished COMPOUND's full reply bytes, written only
+     * after every op in it has run; this one is written per mutating op,
+     * before the COMPOUND finishes, so it can survive a crash the reply
+     * band's record never gets written for. */
+    CHIMERA_KV_TYPE_NFS4_CREATE_CKPT = 0x0B,
+    /* Same idempotent-intent pattern as NFS4_CREATE_CKPT, for REMOVE: which
+     * (parent fh, name) this session's slot last committed a remove for.
+     * Kept as its own record type (rather than reusing NFS4_CREATE_CKPT) so
+     * a slot's CREATE and REMOVE checkpoints -- which can be live at the
+     * same time for two different slots, or even the same slot across two
+     * different COMPOUNDs -- never collide. See chimera_vfs_remove_at_rc()
+     * and nfs_kv_remove_ckpt_key(). */
+    CHIMERA_KV_TYPE_NFS4_REMOVE_CKPT = 0x0C,
+    /* Same idempotent-intent pattern, for LINK: which (source fh, dest
+     * parent fh, dest name) this session's slot last committed a hard link
+     * for. Its own record type for the same reason NFS4_REMOVE_CKPT is not
+     * folded into NFS4_CREATE_CKPT: a slot's LINK checkpoint must not
+     * collide with a CREATE or REMOVE checkpoint live for the same or a
+     * different slot. See chimera_vfs_link_at_rc() and
+     * nfs_kv_link_ckpt_key(). */
+    CHIMERA_KV_TYPE_NFS4_LINK_CKPT = 0x0D,
+    /* 0x0E .. 0xFE reserved for future global record types */
 };
 
 /* Longest normalized client address string an NFSv3 DRC key embeds (IPv6
@@ -257,10 +283,65 @@ nfs_kv_reply_key(
     return p;
 } /* nfs_kv_reply_key */
 
+/* Per-slot create-checkpoint key = [hdr] + sessionid + slotid -- same shape
+ * as nfs_kv_reply_key, deliberately: both are "whatever this slot is doing
+ * now", one op ahead of (and overwritten by) the slot's next use. A separate
+ * record type keeps the two bands from colliding. */
+static inline uint32_t
+nfs_kv_create_ckpt_key(
+    uint8_t       *buf,
+    const uint8_t *sessionid,
+    uint32_t       slotid)
+{
+    uint32_t p = nfs_kv_type_prefix(buf, CHIMERA_KV_TYPE_NFS4_CREATE_CKPT);
+
+    memcpy(buf + p, sessionid, NFS4_SESSIONID_SIZE);
+    p += NFS4_SESSIONID_SIZE;
+    nfs_kv_put_le32(buf, &p, slotid);
+    return p;
+} /* nfs_kv_create_ckpt_key */
+
+/* Per-slot remove-checkpoint key = [hdr] + sessionid + slotid -- same shape
+ * and same slot-scoped "overwritten by next use" lifetime as
+ * nfs_kv_create_ckpt_key, but in CHIMERA_KV_TYPE_NFS4_REMOVE_CKPT's own
+ * band. */
+static inline uint32_t
+nfs_kv_remove_ckpt_key(
+    uint8_t       *buf,
+    const uint8_t *sessionid,
+    uint32_t       slotid)
+{
+    uint32_t p = nfs_kv_type_prefix(buf, CHIMERA_KV_TYPE_NFS4_REMOVE_CKPT);
+
+    memcpy(buf + p, sessionid, NFS4_SESSIONID_SIZE);
+    p += NFS4_SESSIONID_SIZE;
+    nfs_kv_put_le32(buf, &p, slotid);
+    return p;
+} /* nfs_kv_remove_ckpt_key */
+
+/* Per-slot link-checkpoint key = [hdr] + sessionid + slotid -- same shape
+ * and lifetime as nfs_kv_create_ckpt_key/nfs_kv_remove_ckpt_key, but in
+ * CHIMERA_KV_TYPE_NFS4_LINK_CKPT's own band. */
+static inline uint32_t
+nfs_kv_link_ckpt_key(
+    uint8_t       *buf,
+    const uint8_t *sessionid,
+    uint32_t       slotid)
+{
+    uint32_t p = nfs_kv_type_prefix(buf, CHIMERA_KV_TYPE_NFS4_LINK_CKPT);
+
+    memcpy(buf + p, sessionid, NFS4_SESSIONID_SIZE);
+    p += NFS4_SESSIONID_SIZE;
+    nfs_kv_put_le32(buf, &p, slotid);
+    return p;
+} /* nfs_kv_link_ckpt_key */
+
 /* The [hdr] + sessionid prefix that selects one session's records (the session
  * metadata record, or that session's whole reply band). */
 #define CHIMERA_KV_SESSION_PREFIX_LEN (CHIMERA_KV_HDR_LEN + NFS4_SESSIONID_SIZE)
 #define CHIMERA_KV_REPLY_KEY_LEN \
+        (CHIMERA_KV_HDR_LEN + NFS4_SESSIONID_SIZE + 4)
+#define CHIMERA_KV_CREATE_CKPT_KEY_LEN \
         (CHIMERA_KV_HDR_LEN + NFS4_SESSIONID_SIZE + 4)
 #define CHIMERA_KV_SESSION_KEY_LEN    (CHIMERA_KV_HDR_LEN + NFS4_SESSIONID_SIZE)
 

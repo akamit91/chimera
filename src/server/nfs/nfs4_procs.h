@@ -8,6 +8,8 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdlib.h>
+#include <unistd.h>
 #include <sys/stat.h>
 #ifdef _WIN32
 #include "common/platform.h"
@@ -888,12 +890,42 @@ nfs4_fail_undispatched_op(
     struct nfs_resop4                *resop,
     nfsstat4                          status);
 
+/*
+ * Test only: deterministically kill the process right after a chosen
+ * COMPOUND operation has committed (reported NFS4_OK) and before the server
+ * replies to the client or advances to the next operation. Lets an
+ * integration test exercise what a client retry must reconstruct, from
+ * whatever the server persisted, after a crash mid-COMPOUND.
+ *
+ * Disabled unless CHIMERA_NFS4_TEST_CRASH_AFTER_OP_INDEX names the 0-based
+ * index, within the COMPOUND currently executing, of the operation after
+ * which to crash.
+ */
+static inline void
+nfs4_compound_test_crash_after_op(uint32_t op_index)
+{
+    static int target = -2; /* -2: unread; -1: disabled */
+
+    if (target == -2) {
+        const char *env = getenv("CHIMERA_NFS4_TEST_CRASH_AFTER_OP_INDEX");
+        target = (env && *env) ? atoi(env) : -1;
+    }
+
+    if (target >= 0 && (uint32_t) target == op_index) {
+        _exit(137);
+    }
+} /* nfs4_compound_test_crash_after_op */
+
 static inline void
 chimera_nfs4_compound_complete(
     struct nfs_request *req,
     nfsstat4            status)
 {
     struct chimera_server_nfs_thread *thread = req->thread;
+
+    if (status == NFS4_OK) {
+        nfs4_compound_test_crash_after_op(req->index);
+    }
 
     if (status != NFS4_OK) {
         req->res_compound.status = status;

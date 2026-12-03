@@ -15,6 +15,104 @@
 #include "vfs/vfs_release.h"
 #include "vfs/vfs_claim.h"
 #include "vfs/vfs_pnfs.h"
+#include "nfs_kv_keys.h"
+
+/*
+ * REMOVE idempotency across a mid-COMPOUND crash (Task 6', generalizing
+ * nfs4_proc_create.c's CREATE/NF4DIR pattern to REMOVE).
+ *
+ * A crash between remove_at's own commit and the COMPOUND's reply being sent
+ * would otherwise lose all memory of the name having been removed: a
+ * client's retry re-runs remove_at, which this time correctly does NOT find
+ * the name -- but that NFS4ERR_NOENT is the WRONG exactly-once answer, since
+ * the original (uncrashed) attempt would have replied NFS4_OK. Before
+ * dispatching remove_at, the session's slot (sessionid + slotid,
+ * CHIMERA_KV_TYPE_NFS4_REMOVE_CKPT -- see nfs_kv_remove_ckpt_key) durably
+ * records the *intent* -- which parent and name this slot's remove_at is
+ * about to commit -- atomically with that commit
+ * (chimera_vfs_remove_at_rc's reply_ckpt).
+ *
+ * Before dispatching remove_at, REMOVE checks this record first: a match
+ * (same parent fh + name) means this exact remove already committed in a
+ * prior attempt that crashed before replying, so the reply is NFS4_OK
+ * without re-running remove_at at all -- unlike CREATE's replay, no live
+ * lookup is needed, because REMOVE's reply carries no information about the
+ * removed object, only the parent's change_info4, which (as for CREATE's
+ * replay) is reported non-atomic/zero (RFC 7530 2.2.6) in both the normal
+ * and replay paths today. A miss (no record, or one for a different
+ * parent/name) proceeds exactly as before, now also writing the new intent.
+ */
+#define NFS4_REMOVE_CKPT_MAGIC 0x314B5244u /* "DRK1" */
+
+/* Value: magic(4) + parent_fh_len(1) + parent_fh + name_len(1) + name. Same
+ * shape and sizing as nfs4_proc_create.c's NFS4_CREATE_CKPT_VALUE_MAX. */
+#define NFS4_REMOVE_CKPT_VALUE_MAX \
+        (4 + 1 + (CHIMERA_VFS_FH_SIZE + 16) + 1 + (CHIMERA_VFS_NAME_MAX - 1))
+
+static uint32_t
+nfs4_remove_ckpt_serialize(
+    uint8_t    *buf,
+    uint32_t    buf_size,
+    const void *parent_fh,
+    uint32_t    parent_fh_len,
+    const void *name,
+    uint32_t    name_len)
+{
+    uint32_t p = 0;
+
+    if (parent_fh_len > 255 || name_len > 255 ||
+        buf_size < 4 + 1 + parent_fh_len + 1 + name_len) {
+        return 0;
+    }
+
+    nfs_kv_put_le32(buf, &p, NFS4_REMOVE_CKPT_MAGIC);
+    buf[p++] = (uint8_t) parent_fh_len;
+    memcpy(buf + p, parent_fh, parent_fh_len);
+    p += parent_fh_len;
+    buf[p++] = (uint8_t) name_len;
+    memcpy(buf + p, name, name_len);
+    p += name_len;
+    return p;
+} /* nfs4_remove_ckpt_serialize */
+
+/* True if the stored checkpoint names the same (parent fh, name) this REMOVE
+ * is about to act on -- i.e. this is a retry of the request that wrote it,
+ * not an unrelated earlier use of the same slot. */
+static int
+nfs4_remove_ckpt_matches(
+    const uint8_t *buf,
+    uint32_t       len,
+    const void    *parent_fh,
+    uint32_t       parent_fh_len,
+    const void    *name,
+    uint32_t       name_len)
+{
+    uint32_t p;
+    uint32_t stored_len;
+
+    if (len < 5 || nfs_kv_le32(buf) != NFS4_REMOVE_CKPT_MAGIC) {
+        return 0;
+    }
+
+    p          = 4;
+    stored_len = buf[p++];
+    if (p + stored_len > len || stored_len != parent_fh_len ||
+        memcmp(buf + p, parent_fh, parent_fh_len) != 0) {
+        return 0;
+    }
+    p += stored_len;
+
+    if (p >= len) {
+        return 0;
+    }
+    stored_len = buf[p++];
+    if (p + stored_len > len || stored_len != name_len ||
+        memcmp(buf + p, name, name_len) != 0) {
+        return 0;
+    }
+
+    return 1;
+} /* nfs4_remove_ckpt_matches */
 
 /* REMOVE of a name inside a named-attribute directory deletes the named stream
  * of that name from the base file. */
@@ -89,6 +187,12 @@ struct nfs4_remove_ctx {
     uint64_t                        fileid;
     int                             have_layout;
     char                            backing_name[24];
+    /* Reply checkpoint storage for nfs4_remove_mds's idempotency check
+     * (see the file-header comment above); unused when req->session is
+     * NULL or the parent's backend cannot persist one. */
+    struct chimera_vfs_reply_ckpt    ckpt;
+    uint8_t                          ckpt_key[CHIMERA_KV_NFS_KEY_MAX];
+    uint8_t                          ckpt_value[NFS4_REMOVE_CKPT_VALUE_MAX];
 };
 
 static void
@@ -196,11 +300,77 @@ nfs4_remove_mds_complete(
                         nfs4_remove_ds_root_opened, ctx);
 } /* nfs4_remove_mds_complete */
 
+/* Checkpoint lookup callback for nfs4_remove_mds's idempotency check (see
+ * the file-header comment). A match means this exact remove already
+ * committed in a prior attempt that crashed before replying; a miss (or no
+ * checkpoint support) proceeds to remove_at, now also recording the new
+ * intent. */
+static void
+nfs4_remove_ckpt_get_cb(
+    enum chimera_vfs_error error_code,
+    const void            *value,
+    uint32_t                value_len,
+    void                   *private_data)
+{
+    struct nfs4_remove_ctx *ctx  = private_data;
+    struct nfs_request     *req  = ctx->req;
+    struct REMOVE4args     *args = &req->args_compound->argarray[req->index].opremove;
+
+    if (error_code == CHIMERA_VFS_OK && value &&
+        nfs4_remove_ckpt_matches(value, value_len,
+                                 ctx->parent_handle->fh, ctx->parent_handle->fh_len,
+                                 args->target.data, args->target.len)) {
+        struct REMOVE4res *res = &req->res_compound.resarray[req->index].opremove;
+
+        /* Same non-atomic/zero change_info4 fallback the ordinary REMOVE
+         * path already uses when it has no pre/post snapshot (see
+         * chimera_nfs4_remove_stream_complete above); the replay path never
+         * ran the pre/post getattr pair that would populate it for real. */
+        res->resok4.cinfo.atomic = 0;
+        res->resok4.cinfo.before = 0;
+        res->resok4.cinfo.after  = 0;
+        nfs4_remove_finish(ctx, NFS4_OK);
+        return;
+    }
+
+    ctx->ckpt.key_len   = nfs_kv_remove_ckpt_key(ctx->ckpt_key,
+                                                 req->session->nfs4_session_id,
+                                                 req->replay_slot_id);
+    ctx->ckpt.key       = ctx->ckpt_key;
+    ctx->ckpt.value_len = nfs4_remove_ckpt_serialize(ctx->ckpt_value,
+                                                     sizeof(ctx->ckpt_value),
+                                                     ctx->parent_handle->fh,
+                                                     ctx->parent_handle->fh_len,
+                                                     args->target.data,
+                                                     args->target.len);
+    ctx->ckpt.value     = ctx->ckpt_value;
+
+    chimera_vfs_remove_at_rc(req->thread->vfs_thread, &req->cred,
+                             ctx->parent_handle,
+                             args->target.data, args->target.len,
+                             NULL, 0, 0,
+                             CHIMERA_VFS_ATTR_CHANGE | CHIMERA_VFS_ATTR_CTIME,
+                             CHIMERA_VFS_ATTR_CHANGE | CHIMERA_VFS_ATTR_CTIME,
+                             NULL,
+                             &ctx->ckpt,
+                             nfs4_remove_mds_complete, ctx);
+} /* nfs4_remove_ckpt_get_cb */
+
 static void
 nfs4_remove_mds(struct nfs4_remove_ctx *ctx)
 {
     struct nfs_request *req  = ctx->req;
     struct REMOVE4args *args = &req->args_compound->argarray[req->index].opremove;
+
+    if (req->session &&
+        chimera_vfs_can_persist_reply_ckpt(req->thread->vfs_thread, ctx->parent_handle)) {
+        uint32_t key_len = nfs_kv_remove_ckpt_key(ctx->ckpt_key,
+                                                  req->session->nfs4_session_id,
+                                                  req->replay_slot_id);
+        chimera_vfs_get_key(req->thread->vfs_thread, ctx->ckpt_key, key_len,
+                            nfs4_remove_ckpt_get_cb, ctx);
+        return;
+    }
 
     chimera_vfs_remove_at(req->thread->vfs_thread, &req->cred,
                           ctx->parent_handle,
