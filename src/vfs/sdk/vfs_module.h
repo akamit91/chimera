@@ -509,6 +509,28 @@ struct chimera_vfs_module {
     void     (*thread_destroy)(
         void *);
 
+    /* Optional
+     * Supplies a monotonic epoch for the NFSv4 Type 2 ("node + epoch")
+     * client ID allocator (clientid_epoch_source_fn, clientid_allocator.h).
+     * Receives the module's own global state (whatever init() returned).
+     * Must be synchronous and do no I/O: a local read of a value the module
+     * already holds.
+     *
+     *   - returns 0 and sets *epoch (nonzero): an epoch is available.
+     *   - returns EAGAIN (or anything else): not ready yet; the allocator
+     *     reports this as a transient failure (NFS4ERR_DELAY) rather than
+     *     minting an ID with no epoch.
+     *
+     * At most one loaded module may set this: the NFS server queries every
+     * module once at startup (before any client ID can be minted) and
+     * refuses to offer NFSv4 at all if more than one module claims it, or
+     * if the configured allocator needs one and none does.  A module not in
+     * this role leaves it NULL.
+     */
+    int (*get_epoch)(
+        void     *private_data,
+        uint64_t *epoch);
+
     /* Required
      * Called to dispatch a request to the module
      * Receives request and per-thread state pointer as an argument

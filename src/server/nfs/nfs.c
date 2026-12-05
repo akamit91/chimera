@@ -272,6 +272,23 @@ nfs_clientid_resolve_config(struct chimera_server_nfs_shared *shared)
         }
     }
 
+    /* Type 2 ("node + epoch") needs a module-supplied epoch; every VFS
+     * module has already registered (chimera_vfs_init, before any protocol
+     * starts), so the lookup is safe here even though no module has
+     * mounted or established a session yet -- that only affects when the
+     * module's get_epoch starts returning nonzero, not whether it exists. */
+    acfg.epoch_source         = NULL;
+    acfg.epoch_source_private = NULL;
+    if (json_integer_value(json_object_get(cfg, "type")) == CLIENTID_TYPE_NODE_EPOCH) {
+        rc = chimera_vfs_find_epoch_source(shared->vfs, &acfg.epoch_source,
+                                           &acfg.epoch_source_private);
+        chimera_nfs_fatal_if(rc, "NFSv4 client ID allocator: more than one loaded VFS "
+                             "module supplies a client ID epoch source");
+        chimera_nfs_fatal_if(!acfg.epoch_source, "NFSv4 client ID allocator is configured "
+                             "for type 2 (\"node + epoch\") but no loaded VFS module "
+                             "supplies an epoch source (struct chimera_vfs_module.get_epoch)");
+    }
+
     acfg.json = cfg;
     rc        = clientid_allocator_supported(&acfg);
     if (rc) {
@@ -279,6 +296,8 @@ nfs_clientid_resolve_config(struct chimera_server_nfs_shared *shared)
                           "refusing to start rather than run without NFSv4",
                           rc == ENOTSUP ? "not supported by this build" : "invalid");
     }
+    shared->clientid_epoch_source         = acfg.epoch_source;
+    shared->clientid_epoch_source_private = acfg.epoch_source_private;
     return cfg;
 } /* nfs_clientid_resolve_config */
 
@@ -956,8 +975,10 @@ nfs_server_start(void *arg)
     if (shared->nfs4_offered) {
         struct clientid_allocator_config acfg;
 
-        acfg.json = shared->clientid_config;
-        rc        = clientid_allocator_create(&acfg, &shared->clientid_alloc);
+        acfg.json                 = shared->clientid_config;
+        acfg.epoch_source         = shared->clientid_epoch_source;
+        acfg.epoch_source_private = shared->clientid_epoch_source_private;
+        rc                        = clientid_allocator_create(&acfg, &shared->clientid_alloc);
         chimera_nfs_abort_if(rc, "failed to create the NFSv4 client ID allocator: %d", rc);
     }
 
