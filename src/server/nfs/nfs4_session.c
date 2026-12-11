@@ -1732,6 +1732,12 @@ nfs4_client_confirm(
 
     c->nfs4_client_confirmed = 1;
 
+    if (c->unified) {
+        /* CREATE_SESSION is the 4.1+ confirmation, so the client's recovery
+         * record is refreshed from here on, as for SETCLIENTID_CONFIRM. */
+        c->unified->confirmed = 1;
+    }
+
     if (c->nfs4_client_supersedes_id) {
         uint64_t oldid = c->nfs4_client_supersedes_id;
 

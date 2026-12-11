@@ -294,7 +294,10 @@ struct nfs_client {
     uint64_t                 boot_id;
     uint8_t                  owner_string[NFS4_OPAQUE_LIMIT];
     uint16_t                 owner_len;
-    uint8_t                  confirmed     : 1;
+    /* Not a bitfield: it is set under the client table lock or with no lock
+     * at all and read by the recovery writer without one, while the flags
+     * below share a byte and change under the client lock. */
+    _Atomic uint8_t          confirmed;
     uint8_t                  expired       : 1;
     uint8_t                  recovering    : 1;
     uint8_t                  soft_revoked  : 1;
