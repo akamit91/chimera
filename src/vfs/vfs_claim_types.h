@@ -245,6 +245,7 @@ struct chimera_vfs_claim_conflict {
     uint8_t                    used;
     uint8_t                    breaking;     /* holder is mid-break         */
     uint8_t                    revocable;    /* holder could be recalled    */
+    uint8_t                    retry;        /* backend gave no answer yet; try later */
     uint64_t                   offset;
     uint64_t                   length;
     uint64_t                   policy_tag;   /* node-local consumer stamp   */

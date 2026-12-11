@@ -837,7 +837,18 @@ chimera_vfs_bl_range_complete(
          * report no conflict type, and the record degrades to the honest
          * whole-file "somewhere remote". */
         memset(&conflict, 0, sizeof(conflict));
-        if (error_code != CHIMERA_VFS_OK) {
+        if (error_code == CHIMERA_VFS_ERETRY) {
+            /* The backend has no answer yet (for example an arbiter that is
+             * still starting).  Not a failure worth logging, and not a
+             * holder: the caller is told to try again, naming only the
+             * requested range.  This is RANGE claim acquire only.  The
+             * denial is final for this call: a blocking acquire is not
+             * requeued, and when to try again is the protocol layer's
+             * decision. */
+            conflict.retry  = 1;
+            conflict.offset = req_offset;
+            conflict.length = req_length;
+        } else if (error_code != CHIMERA_VFS_OK) {
             /* The backend could not decide at all (I/O or transport error),
              * so nothing names a holder.  The grant is still denied, since it
              * is not confirmed, but only the requested range: a whole-file

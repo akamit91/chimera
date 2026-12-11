@@ -1476,7 +1476,11 @@ struct chimera_vfs_request {
             /* RANGE refusal detail: who holds the conflicting range, so
              * F_GETLK can describe it.  Filled on TEST, and on a refused
              * acquire when the backend knows; r_conflict_type
-             * CHIMERA_VFS_LOCK_UNLOCK means "no conflict". */
+             * CHIMERA_VFS_LOCK_UNLOCK means "no conflict".
+             * A RANGE acquire may instead complete with CHIMERA_VFS_ERETRY
+             * (no decision yet): the claim is denied with the retry flag set,
+             * a blocking acquire is not requeued, and the protocol layer
+             * decides when to ask again. */
             uint8_t                    r_conflict_type;
             uint64_t                   r_conflict_offset;
             uint64_t                   r_conflict_length;
