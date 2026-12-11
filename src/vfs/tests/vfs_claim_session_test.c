@@ -720,6 +720,65 @@ test_session_end_error_does_not_stall(void)
     env_close(&env);
 } /* test_session_end_error_does_not_stall */
 
+static void
+test_release_keep(void)
+{
+    struct env                         env;
+    struct chimera_claim_owner         owner;
+    struct chimera_vfs_claim           claim;
+    struct chimera_vfs_pending_acquire ticket;
+    struct acq                         a;
+    uint64_t                           token;
+
+    fprintf(stderr, "\ntest_release_keep\n");
+
+    /* A claim of a claim session on a session-capable module is kept: the
+     * backend hears nothing about it.  The sentinel release behind it proves
+     * the queue works and that nothing else was queued. */
+    env_open(&env, CAPS_SESSION);
+    init_nfs_owner(&owner, 1, 1);
+    owner.session_id = 77;
+    acquire_range(&env, &claim, &ticket, &owner, 0, 10, &a);
+    CHECK(a.result == CHIMERA_CLAIM_GRANTED, "keep: granted");
+    token = claim.backend_token;
+    CHECK(token != 0, "keep: the backend gave a token");
+    CHECK(chimera_vfs_claim_release_keep(env.thread, env.vfs->vfs_state, env.file, &claim),
+          "keep: kept");
+    CHECK(claim.backend_token == 0, "keep: the token is forgotten");
+    sentinel_release(&env);
+    settle_events(1, "keep: only the sentinel release reached the backend");
+    CHECK(atomic_load(&shim.ev_kind[0]) == EV_RELEASE, "keep: that event is a release");
+    CHECK(atomic_load(&shim.ev_id[0]) != token, "keep: and it is not the kept token");
+    env_close(&env);
+
+    /* No claim session: an ordinary release. */
+    env_open(&env, CAPS_SESSION);
+    init_nfs_owner(&owner, 1, 1);
+    acquire_range(&env, &claim, &ticket, &owner, 0, 10, &a);
+    CHECK(a.result == CHIMERA_CLAIM_GRANTED, "no session: granted");
+    token = claim.backend_token;
+    CHECK(!chimera_vfs_claim_release_keep(env.thread, env.vfs->vfs_state, env.file, &claim),
+          "no session: not kept");
+    settle_events(1, "no session: the release reached the backend");
+    CHECK(atomic_load(&shim.ev_kind[0]) == EV_RELEASE, "no session: it is a release");
+    CHECK(atomic_load(&shim.ev_id[0]) == token, "no session: of the claim's token");
+    env_close(&env);
+
+    /* A module without the capability: an ordinary release, even with a
+     * session id on the owner. */
+    env_open(&env, CAPS_PLAIN);
+    init_nfs_owner(&owner, 1, 1);
+    owner.session_id = 77;
+    acquire_range(&env, &claim, &ticket, &owner, 0, 10, &a);
+    CHECK(a.result == CHIMERA_CLAIM_GRANTED, "plain: granted");
+    token = claim.backend_token;
+    CHECK(!chimera_vfs_claim_release_keep(env.thread, env.vfs->vfs_state, env.file, &claim),
+          "plain: not kept");
+    settle_events(1, "plain: the release reached the backend");
+    CHECK(atomic_load(&shim.ev_id[0]) == token, "plain: of the claim's token");
+    env_close(&env);
+} /* test_release_keep */
+
 int
 main(
     int    argc,
@@ -734,6 +793,7 @@ main(
     test_session_end_follows_the_releases();
     test_session_end_is_only_for_capable_backends();
     test_session_end_error_does_not_stall();
+    test_release_keep();
 
     fprintf(stderr, "All claim session tests passed!\n");
     return 0;

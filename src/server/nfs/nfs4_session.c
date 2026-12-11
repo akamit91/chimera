@@ -2190,6 +2190,9 @@ nfs4_destroy_session(
      * dropped their refs. */
 } /* nfs4_destroy_session */
 
+/* Destroy the unified client of every record in the table, synchronously.
+ * This is the server-shutdown teardown: the range claims of a claim session
+ * are kept in the VFS backend. */
 void
 nfs4_client_table_destroy_unified(
     struct nfs4_client_table  *table,
@@ -2204,7 +2207,8 @@ nfs4_client_table_destroy_unified(
     HASH_ITER(nfs4_client_hh_by_id, table->nfs4_ct_clients_by_id, cur, tmp)
     {
         if (cur->unified) {
-            nfs_client_destroy(cur->unified, state_table, vfs_thread, true);
+            nfs_client_destroy_keep_claims(cur->unified, state_table,
+                                           vfs_thread);
             cur->unified = NULL;
         }
     }

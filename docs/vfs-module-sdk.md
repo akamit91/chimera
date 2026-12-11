@@ -203,7 +203,14 @@ server keeps running; the session id is in `claim_session_end.session_id`.
 It is dispatched in queue order, behind the range releases already queued,
 but the core does not wait for those to complete, so a late `CLAIM_RELEASE`
 for the session may still arrive after it and must be tolerated, and ending
-a session the module does not know is a success.  The
+a session the module does not know is a success.  When the server shuts
+down it does not release the range claims of a client that has a claim
+session id: it unlinks them and forgets the module's token for them without
+sending `CLAIM_RELEASE`, so a module with the capability must keep those
+ranges for the session for `keep_ms` and hold them across a restart of the
+server, until the same client reclaims them or the session ends.  Claims
+released for any other reason, such as `LOCKU`, a close or the lease
+expiring, still arrive as `CLAIM_RELEASE`.  The
 version also adds the result `CHIMERA_VFS_ERETRY`, which a range acquire may
 return to say that no decision can be made yet: the claim is denied with the
 retry flag set on the conflict, a blocking acquire is not requeued, and the

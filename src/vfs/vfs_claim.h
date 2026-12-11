@@ -474,6 +474,21 @@ chimera_vfs_claim_release_nopump(
     struct chimera_vfs_file_state *file,
     struct chimera_vfs_claim      *claim);
 
+/* Release a claim at server shutdown.  A claim of a claim session
+ * (owner.session_id != 0) on a module with CHIMERA_VFS_CAP_CLAIM_SESSION is
+ * only dropped from this process: the claim is unlinked and its backend
+ * token forgotten, and the module is not told, so it can keep the range for
+ * the client to reclaim after the restart.  Returns true then.  Any other
+ * claim is released as chimera_vfs_claim_release does, and false is returned.
+ * Waiters are not woken: at shutdown they would complete against a connection
+ * that is already gone. */
+SYMBOL_EXPORT bool
+chimera_vfs_claim_release_keep(
+    struct chimera_vfs_thread     *thread,
+    struct chimera_vfs_state      *state,
+    struct chimera_vfs_file_state *file,
+    struct chimera_vfs_claim      *claim);
+
 /* Release an open's ACCESS claim and its reference to a cache grant under
  * the same file lock, then pump waiters. The optional grant must belong to
  * file; the caller must detach its protocol member before calling. A shared

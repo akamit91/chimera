@@ -824,6 +824,83 @@ test_claim_session_end_hook(void)
     printf("ok: claim_session_end_hook\n");
 } /* test_claim_session_end_hook */
 
+/* One lock state under a fresh open, with an extra acquire reference held so
+ * the lock state outlives the client teardown and its flag can be read. */
+static struct nfs_lock_state *
+make_held_lock_state(
+    struct nfs_state_table *table,
+    struct nfs_client      *client)
+{
+    struct nfs_open_owner *oo;
+    struct nfs_open_state *os;
+    struct nfs_lock_owner *lo;
+    struct nfs_lock_state *ls;
+    struct stateid4        sid, lock_sid;
+    void                  *acquired;
+    uint8_t                acquired_type;
+    bool                   created;
+    uint8_t                fh[4] = { 0x0F, 0x5E, 0xED, 0x03 };
+
+    oo = nfs_open_owner_find_or_create(client, "owner-K", 7, &created);
+    os = nfs_open_state_create(oo, 0, NULL, 0, fh, sizeof(fh),
+                               OPEN4_SHARE_ACCESS_BOTH, OPEN4_SHARE_DENY_NONE,
+                               /*handle_dup*/ NULL, table, &sid);
+    lo = nfs_lock_owner_find_or_create(client, "lockowner-K", 11, &created);
+    ls = nfs_lock_state_create(lo, os, NULL, table, &lock_sid);
+    CHECK(ls != NULL);
+    CHECK(nfs_state_table_acquire(table, &lock_sid, NFS4_SLOT_TYPE_LOCK,
+                                  &acquired, &acquired_type) == NFS4_OK);
+    CHECK(acquired == ls);
+
+    /* The client's hash tables keep their own references to both owners. */
+    nfs_lock_owner_put(lo);
+    nfs_open_owner_put(oo);
+    return ls;
+} /* make_held_lock_state */
+
+static void
+test_keep_claims_on_shutdown(void)
+{
+    struct nfs_state_table table;
+    struct nfs_client     *kept, *plain, *expired;
+    struct nfs_lock_state *ls_kept, *ls_plain, *ls_expired;
+
+    nfs_state_table_init(&table, 1);
+    table.claim_session_end = count_session_end;
+    end_calls               = 0;
+
+    kept       = nfs_client_alloc(21, "client-keep", 11, 0x7931, 1);
+    plain      = nfs_client_alloc(22, "client-plain", 12, 0x7932, 1);
+    expired    = nfs_client_alloc(23, "client-expired", 14, 0x7933, 1);
+    ls_kept    = make_held_lock_state(&table, kept);
+    ls_plain   = make_held_lock_state(&table, plain);
+    ls_expired = make_held_lock_state(&table, expired);
+
+    /* Shutdown: the lock state is marked, and no session end is sent. */
+    nfs_client_destroy_keep_claims(kept, &table, NULL);
+    CHECK(ls_kept->keep_claims == 1);
+    CHECK(end_calls == 0);
+
+    /* A synchronous destroy that is not the shutdown keeps nothing. */
+    nfs_client_destroy(plain, &table, NULL, true);
+    CHECK(ls_plain->keep_claims == 0);
+
+    /* Lease expiry keeps nothing and ends the session once. */
+    nfs_client_expire_state(expired, &table, NULL);
+    CHECK(ls_expired->keep_claims == 0);
+    CHECK(end_calls == 1);
+
+    /* The lease sweep retires the expired record afterwards: no second end. */
+    nfs_client_destroy(expired, &table, NULL, false);
+    CHECK(end_calls == 1);
+
+    nfs_state_table_release(&table, ls_kept, NFS4_SLOT_TYPE_LOCK, NULL);
+    nfs_state_table_release(&table, ls_plain, NFS4_SLOT_TYPE_LOCK, NULL);
+    nfs_state_table_release(&table, ls_expired, NFS4_SLOT_TYPE_LOCK, NULL);
+    nfs_state_table_free(&table, NULL);
+    printf("ok: keep_claims_on_shutdown\n");
+} /* test_keep_claims_on_shutdown */
+
 int
 main(
     int   argc,
@@ -848,6 +925,7 @@ main(
     test_claim_session_id();
     test_claim_owner_set_session();
     test_claim_session_end_hook();
+    test_keep_claims_on_shutdown();
 
     printf("PASS: all state table tests\n");
     return 0;

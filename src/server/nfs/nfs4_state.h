@@ -515,6 +515,13 @@ struct nfs_lock_state {
     uint8_t                         on_open_list;
     uint8_t                         on_owner_list;
 
+    /* Set by the server-shutdown teardown (nfs_client_destroy_keep_claims)
+     * before this state's lifetime reference is dropped, and read by
+     * lock_state_cleanup on the last reference: the range claims of a claim
+     * session are then dropped from this process without telling the VFS
+     * backend, so it can keep them for the client to reclaim. */
+    uint8_t                         keep_claims;
+
     _Atomic uint32_t                refcount;
     _Atomic uint8_t                 destroyed;
 };
@@ -1077,6 +1084,16 @@ nfs_client_destroy(
     struct nfs_state_table    *table,
     struct chimera_vfs_thread *vfs_thread,
     bool                       synchronous);
+
+/* The server-shutdown form of nfs_client_destroy: synchronous, and the range
+ * claims of a claim session are not released through the VFS backend
+ * (chimera_vfs_claim_release_keep).  Only nfs4_client_table_destroy_unified
+ * calls it. */
+SYMBOL_EXPORT void
+nfs_client_destroy_keep_claims(
+    struct nfs_client         *client,
+    struct nfs_state_table    *table,
+    struct chimera_vfs_thread *vfs_thread);
 
 /* Expire all state underneath a client, but keep the client record itself as
  * an expired tombstone so later clientid operations can return EXPIRED. */

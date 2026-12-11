@@ -1961,6 +1961,31 @@ chimera_vfs_claim_release_nopump(
                                             NULL);
 } /* chimera_vfs_claim_release_nopump */
 
+SYMBOL_EXPORT bool
+chimera_vfs_claim_release_keep(
+    struct chimera_vfs_thread     *thread,
+    struct chimera_vfs_state      *state,
+    struct chimera_vfs_file_state *file,
+    struct chimera_vfs_claim      *claim)
+{
+    if (claim->owner.session_id == 0 ||
+        !(chimera_vfs_module_capabilities(thread, file->fh, file->fh_len) &
+          CHIMERA_VFS_CAP_CLAIM_SESSION)) {
+        chimera_vfs_claim_release(state, file, claim);
+        return false;
+    }
+
+    evpl_mutex_lock(&file->lock);
+    if (claim->file == file) {
+        chimera_vfs_claim_unlink_locked(file, claim);
+    }
+    claim->backend_token = 0;
+    evpl_mutex_unlock(&file->lock);
+
+    chimera_vfs_claim_backend_reeval(state, file);
+    return true;
+} /* chimera_vfs_claim_release_keep */
+
 SYMBOL_EXPORT void
 chimera_vfs_claim_shrink(
     struct chimera_vfs_file_state *file,

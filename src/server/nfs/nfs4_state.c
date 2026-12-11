@@ -700,14 +700,18 @@ nfs_client_put(struct nfs_client *client)
  *
  * Idempotent: gated by an atomic CAS on `destroyed`.  A losing CAS returns
  * without touching state, so concurrent destroyers (e.g. two CLOSEs on the
- * same stateid, or DESTROY_CLIENTID racing CLOSE) are safe. */
+ * same stateid, or DESTROY_CLIENTID racing CLOSE) are safe.
+ *
+ * keep marks every lock state it tears down so its cleanup keeps the claims
+ * of a claim session (server shutdown only). */
 static void
 open_state_destroy_locked(
     struct nfs_open_owner     *owner,
     struct nfs_open_state     *state,
     struct nfs_state_table    *table,
     struct chimera_vfs_thread *vfs_thread,
-    bool                       expire)
+    bool                       expire,
+    bool                       keep)
 {
     uint8_t prev_destroyed;
 
@@ -750,6 +754,11 @@ open_state_destroy_locked(
                 nfs_state_table_expire_slot(table, ls->shard, ls->slot_idx);
             } else {
                 nfs_state_table_free_slot(table, ls->shard, ls->slot_idx);
+            }
+            /* Before the reference drop below: whoever drops the last one
+             * runs lock_state_cleanup and reads this. */
+            if (keep) {
+                ls->keep_claims = 1;
             }
             uint32_t lprev = atomic_fetch_sub_explicit(&ls->refcount, 1,
                                                        memory_order_acq_rel);
@@ -801,12 +810,13 @@ nfs_client_claim_session_end(
     table->claim_session_end(table->claim_session_ctx, vfs_thread, client);
 } /* nfs_client_claim_session_end */
 
-void
-nfs_client_destroy(
+static void
+nfs_client_destroy_impl(
     struct nfs_client         *client,
     struct nfs_state_table    *table,
     struct chimera_vfs_thread *vfs_thread,
-    bool                       synchronous)
+    bool                       synchronous,
+    bool                       keep)
 {
     if (!client) {
         return;
@@ -830,7 +840,7 @@ nfs_client_destroy(
         {
             /* The whole client is going away (lease expiry / reboot /
              * DESTROY_CLIENTID); mark its stateids EXPIRED, not free. */
-            open_state_destroy_locked(oo, os, table, vfs_thread, true);
+            open_state_destroy_locked(oo, os, table, vfs_thread, true, keep);
         }
         evpl_mutex_unlock(&oo->lock);
 
@@ -886,7 +896,26 @@ nfs_client_destroy(
     }
 
     nfs_client_put(client);
+} /* nfs_client_destroy_impl */
+
+void
+nfs_client_destroy(
+    struct nfs_client         *client,
+    struct nfs_state_table    *table,
+    struct chimera_vfs_thread *vfs_thread,
+    bool                       synchronous)
+{
+    nfs_client_destroy_impl(client, table, vfs_thread, synchronous, false);
 } /* nfs_client_destroy */
+
+void
+nfs_client_destroy_keep_claims(
+    struct nfs_client         *client,
+    struct nfs_state_table    *table,
+    struct chimera_vfs_thread *vfs_thread)
+{
+    nfs_client_destroy_impl(client, table, vfs_thread, true, true);
+} /* nfs_client_destroy_keep_claims */
 
 void
 nfs_client_expire_state(
@@ -911,7 +940,7 @@ nfs_client_expire_state(
         struct nfs_open_state *os, *os_tmp;
         HASH_ITER(hh, oo->states_by_fh, os, os_tmp)
         {
-            open_state_destroy_locked(oo, os, table, vfs_thread, true);
+            open_state_destroy_locked(oo, os, table, vfs_thread, true, false);
         }
         evpl_mutex_unlock(&oo->lock);
 
@@ -1426,7 +1455,7 @@ nfs_open_state_destroy(
     evpl_mutex_lock(&owner->lock);
     /* A single open being closed/rolled back -- its stateid becomes invalid
      * (free), not expired. */
-    open_state_destroy_locked(owner, state, table, vfs_thread, false);
+    open_state_destroy_locked(owner, state, table, vfs_thread, false, false);
     evpl_mutex_unlock(&owner->lock);
 } /* nfs_open_state_destroy */
 
@@ -1971,8 +2000,22 @@ lock_state_cleanup(
     while (rl) {
         tmp = rl->next;
         if (vfs_state) {
-            nfs4_range_lease_drop_carried(vfs_state, rl);
-            chimera_vfs_claim_release(vfs_state, rl->file_state, &rl->claim);
+            if (state->keep_claims) {
+                /* Server shutdown: a claim of a claim session is dropped
+                 * here and the backend keeps its record, carried tokens
+                 * included (they belong to the same session).  Any other
+                 * claim is released inside release_keep, and then its
+                 * carried tokens are released too. */
+                if (!chimera_vfs_claim_release_keep(vfs_thread, vfs_state,
+                                                    rl->file_state,
+                                                    &rl->claim)) {
+                    nfs4_range_lease_drop_carried(vfs_state, rl);
+                }
+            } else {
+                nfs4_range_lease_drop_carried(vfs_state, rl);
+                chimera_vfs_claim_release(vfs_state, rl->file_state,
+                                          &rl->claim);
+            }
             chimera_vfs_state_put(vfs_state, rl->file_state);
         }
         free(rl->carried);
