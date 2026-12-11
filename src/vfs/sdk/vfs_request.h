@@ -131,7 +131,8 @@ struct chimera_vfs_mount_options {
 #define CHIMERA_VFS_OP_READ_PLUS                44
 #define CHIMERA_VFS_OP_WRITE_SAME               45
 #define CHIMERA_VFS_OP_RENAME_STREAM            46
-#define CHIMERA_VFS_OP_NUM                      47
+#define CHIMERA_VFS_OP_CLAIM_SESSION_END        47
+#define CHIMERA_VFS_OP_NUM                      48
 
 /* chimera_vfs_module.blocking_ops holds one bit per opcode. */
 _Static_assert(CHIMERA_VFS_OP_NUM <= 64,
@@ -253,6 +254,7 @@ _Static_assert(CHIMERA_VFS_OP_NUM <= 64,
 /* RANGE claim flags (claim_acquire.flags) */
 #define CHIMERA_VFS_CLAIM_WAIT                  (1U << 0) /* block until grantable (F_SETLKW) */
 #define CHIMERA_VFS_CLAIM_TEST                  (1U << 1) /* probe only, do not acquire (F_GETLK) */
+#define CHIMERA_VFS_CLAIM_RECLAIM               (1U << 2) /* the claim re-establishes one held before a restart */
 
 /* Readdir flags */
 #define CHIMERA_VFS_READDIR_EMIT_DOT            (1U << 0) /* Emit "." and ".." entries */
@@ -1467,6 +1469,12 @@ struct chimera_vfs_request {
                 uint64_t       token,
                 uint8_t        retain);
             void                      *recall_arg;
+            /* RANGE, CHIMERA_VFS_CAP_CLAIM_SESSION modules only (zero for any
+             * other).  The claim session of the client taking the lock, and
+             * how long, in milliseconds, the module should keep the claim if
+             * the server goes away without releasing it. */
+            uint64_t                   session_id;
+            uint32_t                   keep_ms;
             uint64_t                   r_token;    /* backend-opaque, 0 = none  */
             uint8_t                    r_granted;  /* AGGREGATE: granted subset
                                                     *  of rev_used (deny bits are
@@ -1509,6 +1517,22 @@ struct chimera_vfs_request {
             uint64_t                   length;
             struct chimera_claim_owner owner;
         } claim_release;
+
+        struct {
+            /* Backend claim session end (CHIMERA_VFS_OP_CLAIM_SESSION_END),
+             * sent only to modules with CHIMERA_VFS_CAP_CLAIM_SESSION.  A
+             * CLAIM_RELEASE for the session can still arrive after this op
+             * and must be tolerated: the core dispatches the session end in
+             * queue order behind the releases already queued, but it does
+             * not wait for those to complete, and a release can reach the
+             * module late (a synchronous flush, several delegation
+             * threads, or a module that lists CLAIM_RELEASE but not this
+             * opcode in its blocking ops).  Ending a session the module
+             * does not know is a success.  The claim session named here
+             * has ended while the server keeps running: every range claim
+             * the module holds for it may be dropped. */
+            uint64_t session_id;
+        } claim_session_end;
 
         struct {
             struct chimera_vfs_open_handle *handle;

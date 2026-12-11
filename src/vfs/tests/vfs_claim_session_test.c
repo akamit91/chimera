@@ -8,9 +8,11 @@
  * can answer one with a chosen status.
  */
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #undef NDEBUG
 #include <assert.h>
 
@@ -43,22 +45,75 @@ extern struct chimera_vfs_module vfs_memfs;
 
 /* ---- the claimmod shim ------------------------------------------------- */
 
+#define EV_MAX         32
+#define EV_RELEASE     1
+#define EV_SESSION_END 2
+
 struct shim_rec {
     /* Acquires are dispatched inline on the calling (test) thread. */
-    int acquires;
+    int                    acquires;
+    uint8_t                acq_flags;
+    uint64_t               acq_session_id;
+    uint32_t               acq_keep_ms;
+    uint64_t               acq_owner_session_id;
+    uint8_t                acq_owner_flags;
     /* The status the next acquire returns; CHIMERA_VFS_OK delegates to memfs. */
     enum chimera_vfs_error answer;
+    /* The status a claim session end returns. */
+    enum chimera_vfs_error end_answer;
+    /* Backend events in completion order.  Releases are dispatched by the VFS
+     * service thread.  n_events reserves a slot with an atomic add, so a
+     * waiter that sees the count may still see an unfilled slot.  A writer
+     * therefore stores ev_id first and ev_kind last with release ordering;
+     * ev_kind is never 0 for a real event, and a reader that load-acquires a
+     * non-zero ev_kind[i] sees ev_id[i]. */
+    _Atomic int            n_events;
+    _Atomic int            ev_kind[EV_MAX];
+    _Atomic uint64_t       ev_id[EV_MAX];
 };
 
 static struct shim_rec shim;
+
+static void
+shim_event(
+    int      kind,
+    uint64_t id)
+{
+    int i = atomic_fetch_add(&shim.n_events, 1);
+
+    assert(i < EV_MAX);
+    atomic_store_explicit(&shim.ev_id[i], id, memory_order_relaxed);
+    atomic_store_explicit(&shim.ev_kind[i], kind, memory_order_release);
+} /* shim_event */
 
 static void
 claimmod_dispatch(
     struct chimera_vfs_request *request,
     void                       *private_data)
 {
+    if (request->opcode == CHIMERA_VFS_OP_CLAIM_SESSION_END) {
+        shim_event(EV_SESSION_END, request->claim_session_end.session_id);
+        request->status = shim.end_answer;
+        request->complete(request);
+        return;
+    }
+    if (request->opcode == CHIMERA_VFS_OP_CLAIM_RELEASE) {
+        /* memfs completes inline, and the request is gone once it has.  The
+         * event is recorded after the dispatch returns, so a waiter that sees
+         * it knows the backend has finished with the release. */
+        uint64_t token = request->claim_release.token;
+
+        vfs_memfs.dispatch(request, private_data);
+        shim_event(EV_RELEASE, token);
+        return;
+    }
     if (request->opcode == CHIMERA_VFS_OP_CLAIM_ACQUIRE) {
         shim.acquires++;
+        shim.acq_flags            = request->claim_acquire.flags;
+        shim.acq_session_id       = request->claim_acquire.session_id;
+        shim.acq_keep_ms          = request->claim_acquire.keep_ms;
+        shim.acq_owner_session_id = request->claim_acquire.owner.session_id;
+        shim.acq_owner_flags      = request->claim_acquire.owner.flags;
         if (shim.answer != CHIMERA_VFS_OK) {
             request->claim_acquire.r_granted = 0;
             request->status                  = shim.answer;
@@ -262,7 +317,8 @@ env_close(struct env *env)
 
 /* memfs capabilities without AGGREGATE: a backend that arbitrates byte
  * ranges only. */
-#define CAPS_PLAIN (vfs_memfs.capabilities & ~(uint64_t) CHIMERA_VFS_CAP_CLAIM_AGGREGATE)
+#define CAPS_PLAIN   (vfs_memfs.capabilities & ~(uint64_t) CHIMERA_VFS_CAP_CLAIM_AGGREGATE)
+#define CAPS_SESSION (CAPS_PLAIN | CHIMERA_VFS_CAP_CLAIM_SESSION)
 
 struct acq {
     int                               fired;
@@ -320,6 +376,37 @@ init_nfs_owner(
     owner->owner_lo   = owner_id;
 } /* init_nfs_owner */
 
+/* Poll until the shim has recorded `want` events and published the last of
+ * them.  The service thread delivers them asynchronously; 5 s is far above
+ * any healthy delay. */
+static void
+wait_events(int want)
+{
+    int tries = 0;
+
+    assert(want > 0 && want <= EV_MAX);
+    while (atomic_load(&shim.n_events) < want ||
+           atomic_load_explicit(&shim.ev_kind[want - 1], memory_order_acquire) == 0) {
+        usleep(1000);
+        if (++tries > 5000) {
+            CHECK(0, "timed out waiting for backend events");
+        }
+    }
+} /* wait_events */
+
+/* Wait for `want` events, then give the service thread time to deliver any
+ * extra one and check the count did not grow.  Used where the point of the
+ * test is that something does NOT reach the backend. */
+static void
+settle_events(
+    int         want,
+    const char *name)
+{
+    wait_events(want);
+    usleep(100000);
+    CHECK(atomic_load(&shim.n_events) == want, name);
+} /* settle_events */
+
 /* ---- tests -------------------------------------------------------------- */
 
 static void
@@ -370,9 +457,268 @@ test_retry_denies_without_a_holder(void)
     acquire_range(&env, &claim, &ticket, &owner, 100, 50, &a);
     CHECK(a.result == CHIMERA_CLAIM_GRANTED, "the same range is granted once the backend answers");
     chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &claim);
+    wait_events(1);
 
     env_close(&env);
 } /* test_retry_denies_without_a_holder */
+
+static void
+test_range_only_backend_releases(void)
+{
+    struct env                         env;
+    struct chimera_claim_owner         owner;
+    struct chimera_vfs_claim           claim;
+    struct chimera_vfs_pending_acquire ticket;
+    struct acq                         a;
+    uint64_t                           token;
+
+    fprintf(stderr, "\ntest_range_only_backend_releases\n");
+    env_open(&env, CAPS_PLAIN);
+    init_nfs_owner(&owner, 1, 1);
+
+    acquire_range(&env, &claim, &ticket, &owner, 0, 10, &a);
+    CHECK(a.result == CHIMERA_CLAIM_GRANTED, "the range is granted");
+    token = claim.backend_token;
+    CHECK(token != 0, "the backend returned a token");
+
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &claim);
+    wait_events(1);
+    CHECK(atomic_load(&shim.ev_kind[0]) == EV_RELEASE, "the backend saw a release");
+    CHECK(atomic_load(&shim.ev_id[0]) == token, "the release names the granted token");
+
+    env_close(&env);
+} /* test_range_only_backend_releases */
+
+static void
+test_session_probe(void)
+{
+    struct env env;
+
+    fprintf(stderr, "\ntest_session_probe\n");
+
+    env_open(&env, CAPS_PLAIN);
+    CHECK(chimera_vfs_claim_backend_range_capable(env.vfs->vfs_state), "plain: range capable");
+    CHECK(!chimera_vfs_claim_backend_session_capable(env.vfs->vfs_state), "plain: not session capable");
+    env_close(&env);
+
+    env_open(&env, CAPS_SESSION);
+    CHECK(chimera_vfs_claim_backend_range_capable(env.vfs->vfs_state), "session: range capable");
+    CHECK(chimera_vfs_claim_backend_session_capable(env.vfs->vfs_state), "session: session capable");
+    env_close(&env);
+} /* test_session_probe */
+
+struct probe {
+    int     fired;
+    int     error;
+    uint8_t granted;
+};
+
+static void
+probe_cb(
+    enum chimera_vfs_error                     error_code,
+    uint8_t                                    granted,
+    uint64_t                                   token,
+    const struct chimera_claim_range_conflict *bconflict,
+    void                                      *private_data)
+{
+    struct probe *p = private_data;
+
+    p->fired   = 1;
+    p->error   = (int) error_code;
+    p->granted = granted;
+} /* probe_cb */
+
+static void
+test_session_fields_reach_a_capable_backend(void)
+{
+    struct env                         env;
+    struct chimera_claim_owner         owner;
+    struct chimera_vfs_claim           claim;
+    struct chimera_vfs_pending_acquire ticket;
+    struct acq                         a;
+    struct probe                       p;
+
+    fprintf(stderr, "\ntest_session_fields_reach_a_capable_backend\n");
+
+    /* A capable module gets the session id, the keep time and the reclaim flag. */
+    env_open(&env, CAPS_SESSION);
+    chimera_vfs_claim_set_session_keep_ms(env.vfs->vfs_state, 5000);
+    init_nfs_owner(&owner, 1, 1);
+    owner.session_id = 77;
+    owner.flags      = CHIMERA_CLAIM_OWNER_RECLAIM;
+
+    acquire_range(&env, &claim, &ticket, &owner, 0, 10, &a);
+    CHECK(a.result == CHIMERA_CLAIM_GRANTED, "capable: granted");
+    CHECK(shim.acq_session_id == 77, "capable: the backend sees the session id");
+    CHECK(shim.acq_keep_ms == 5000, "capable: the backend sees the keep time");
+    CHECK((shim.acq_flags & CHIMERA_VFS_CLAIM_RECLAIM) != 0, "capable: the reclaim flag is set");
+    CHECK(shim.acq_owner_session_id == 77, "capable: the owner copy carries the session id");
+    CHECK((shim.acq_owner_flags & CHIMERA_CLAIM_OWNER_RECLAIM) != 0, "capable: the owner copy carries the bit");
+    CHECK(claim.owner.session_id == 77, "capable: the claim keeps its session id");
+    CHECK((claim.owner.flags & CHIMERA_CLAIM_OWNER_RECLAIM) == 0,
+          "capable: the reclaim bit is cleared once the backend granted");
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &claim);
+
+    /* A probe carries the session id too, and no reclaim flag. */
+    owner.flags = 0;
+    memset(&p, 0, sizeof(p));
+    chimera_vfs_claim_backend_test_range(env.thread, env.vfs->vfs_state, env.file,
+                                         env.fh, env.fh_len, env.file->fh_hash,
+                                         1, 0, 10, &owner, probe_cb, &p);
+    CHECK(p.fired && p.error == CHIMERA_VFS_OK, "capable: the probe completed");
+    CHECK(shim.acquires == 2, "capable: the probe reached the backend");
+    CHECK(shim.acq_session_id == 77, "capable: the probe carries the session id");
+    CHECK((shim.acq_flags & CHIMERA_VFS_CLAIM_TEST) != 0, "capable: the probe is a TEST");
+    CHECK((shim.acq_flags & CHIMERA_VFS_CLAIM_RECLAIM) == 0, "capable: the probe is not a reclaim");
+
+    /* The two owner flags share a field: clearing the reclaim bit on grant
+     * must leave the node-scoped identity bit alone. */
+    owner.flags = CHIMERA_CLAIM_OWNER_UNSTABLE | CHIMERA_CLAIM_OWNER_RECLAIM;
+    acquire_range(&env, &claim, &ticket, &owner, 20, 10, &a);
+    CHECK(a.result == CHIMERA_CLAIM_GRANTED, "capable: second claim granted");
+    CHECK((shim.acq_flags & CHIMERA_VFS_CLAIM_RECLAIM) != 0, "capable: second claim reclaims");
+    CHECK(claim.owner.flags == CHIMERA_CLAIM_OWNER_UNSTABLE,
+          "capable: grant clears the reclaim bit and keeps UNSTABLE");
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &claim);
+    wait_events(2);
+    env_close(&env);
+
+    /* A module without the capability sees none of it. */
+    env_open(&env, CAPS_PLAIN);
+    chimera_vfs_claim_set_session_keep_ms(env.vfs->vfs_state, 5000);
+    init_nfs_owner(&owner, 1, 1);
+    owner.session_id = 77;
+    owner.flags      = CHIMERA_CLAIM_OWNER_RECLAIM;
+
+    acquire_range(&env, &claim, &ticket, &owner, 0, 10, &a);
+    CHECK(a.result == CHIMERA_CLAIM_GRANTED, "plain: granted");
+    CHECK(shim.acq_session_id == 0, "plain: no session id");
+    CHECK(shim.acq_keep_ms == 0, "plain: no keep time");
+    CHECK((shim.acq_flags & CHIMERA_VFS_CLAIM_RECLAIM) == 0, "plain: no reclaim flag");
+    CHECK(shim.acq_owner_session_id == 0, "plain: the owner copy has no session id");
+    CHECK((shim.acq_owner_flags & CHIMERA_CLAIM_OWNER_RECLAIM) == 0, "plain: the owner copy has no reclaim bit");
+    CHECK(claim.owner.session_id == 77, "plain: the claim itself still carries the id");
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &claim);
+    wait_events(1);
+    env_close(&env);
+} /* test_session_fields_reach_a_capable_backend */
+
+/* One unrelated release, to prove the queue still delivers after something
+ * that must not reach the backend. */
+static void
+sentinel_release(struct env *env)
+{
+    struct chimera_claim_owner         owner;
+    struct chimera_vfs_claim           claim;
+    struct chimera_vfs_pending_acquire ticket;
+    struct acq                         a;
+
+    init_nfs_owner(&owner, 9, 9);
+    acquire_range(env, &claim, &ticket, &owner, 1000, 1, &a);
+    CHECK(a.result == CHIMERA_CLAIM_GRANTED, "sentinel: granted");
+    chimera_vfs_claim_release(env->vfs->vfs_state, env->file, &claim);
+} /* sentinel_release */
+
+static void
+test_session_end_follows_the_releases(void)
+{
+    struct env                         env;
+    struct chimera_claim_owner         owner;
+    struct chimera_vfs_claim           claim;
+    struct chimera_vfs_pending_acquire ticket;
+    struct acq                         a;
+    uint64_t                           token;
+
+    fprintf(stderr, "\ntest_session_end_follows_the_releases\n");
+    env_open(&env, CAPS_SESSION);
+    init_nfs_owner(&owner, 1, 1);
+    owner.session_id = 77;
+
+    acquire_range(&env, &claim, &ticket, &owner, 0, 10, &a);
+    CHECK(a.result == CHIMERA_CLAIM_GRANTED, "granted");
+    token = claim.backend_token;
+
+    /* Hold the pump back so both items are queued before either is
+     * dispatched: the service thread blocks on bl_dispatch_lock with the
+     * release as its peeked head.  Neither enqueue takes that lock on the
+     * calling thread, so this cannot deadlock.  Without it the pump could
+     * dispatch the release before the session end is queued, and a session
+     * end that skipped the queue or jumped to its head would still look
+     * ordered. */
+    evpl_mutex_lock(&env.vfs->vfs_state->bl_dispatch_lock);
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &claim);
+    chimera_vfs_claim_backend_session_end(env.vfs->vfs_state, 77);
+    evpl_mutex_unlock(&env.vfs->vfs_state->bl_dispatch_lock);
+
+    settle_events(2, "exactly a release and a session end");
+    CHECK(atomic_load(&shim.ev_kind[0]) == EV_RELEASE, "the release comes first");
+    CHECK(atomic_load(&shim.ev_id[0]) == token, "the release names the token");
+    CHECK(atomic_load(&shim.ev_kind[1]) == EV_SESSION_END, "the session end comes second");
+    CHECK(atomic_load(&shim.ev_id[1]) == 77, "the session end names session 77");
+
+    env_close(&env);
+} /* test_session_end_follows_the_releases */
+
+static void
+test_session_end_is_only_for_capable_backends(void)
+{
+    struct env env;
+
+    fprintf(stderr, "\ntest_session_end_is_only_for_capable_backends\n");
+
+    /* A module without the capability is never told. */
+    env_open(&env, CAPS_PLAIN);
+    chimera_vfs_claim_backend_session_end(env.vfs->vfs_state, 77);
+    sentinel_release(&env);
+    settle_events(1, "plain: only the sentinel release reached the backend");
+    CHECK(atomic_load(&shim.ev_kind[0]) == EV_RELEASE, "plain: that event is the release");
+    env_close(&env);
+
+    /* Session id 0 means no session: nothing to end. */
+    env_open(&env, CAPS_SESSION);
+    chimera_vfs_claim_backend_session_end(env.vfs->vfs_state, 0);
+    sentinel_release(&env);
+    settle_events(1, "capable: session 0 is ignored");
+    CHECK(atomic_load(&shim.ev_kind[0]) == EV_RELEASE, "capable: only the release arrived");
+    env_close(&env);
+} /* test_session_end_is_only_for_capable_backends */
+
+static void
+test_session_end_error_does_not_stall(void)
+{
+    struct env                         env;
+    struct chimera_claim_owner         owner;
+    struct chimera_vfs_claim           claim;
+    struct chimera_vfs_pending_acquire ticket;
+    struct acq                         a;
+    uint64_t                           token;
+
+    fprintf(stderr, "\ntest_session_end_error_does_not_stall\n");
+    env_open(&env, CAPS_SESSION);
+    init_nfs_owner(&owner, 1, 1);
+    owner.session_id = 77;
+
+    shim.end_answer = CHIMERA_VFS_EIO;
+    acquire_range(&env, &claim, &ticket, &owner, 0, 10, &a);
+    CHECK(a.result == CHIMERA_CLAIM_GRANTED, "granted");
+    token = claim.backend_token;
+
+    /* Queue both before the pump dispatches either (see
+     * test_session_end_follows_the_releases), this time with the session end
+     * ahead of the release: a failing session end must not hold back the
+     * release queued behind it. */
+    evpl_mutex_lock(&env.vfs->vfs_state->bl_dispatch_lock);
+    chimera_vfs_claim_backend_session_end(env.vfs->vfs_state, 77);
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &claim);
+    evpl_mutex_unlock(&env.vfs->vfs_state->bl_dispatch_lock);
+
+    wait_events(2);
+    CHECK(atomic_load(&shim.ev_kind[0]) == EV_SESSION_END, "the failing session end was delivered");
+    CHECK(atomic_load(&shim.ev_kind[1]) == EV_RELEASE, "the release behind it still goes out");
+    CHECK(atomic_load(&shim.ev_id[1]) == token, "and names its token");
+
+    env_close(&env);
+} /* test_session_end_error_does_not_stall */
 
 int
 main(
@@ -382,6 +728,12 @@ main(
     chimera_log_init();
 
     test_retry_denies_without_a_holder();
+    test_range_only_backend_releases();
+    test_session_probe();
+    test_session_fields_reach_a_capable_backend();
+    test_session_end_follows_the_releases();
+    test_session_end_is_only_for_capable_backends();
+    test_session_end_error_does_not_stall();
 
     fprintf(stderr, "All claim session tests passed!\n");
     return 0;

@@ -1224,6 +1224,9 @@ chimera_nfs4_lock(
         owner.owner_lo   = XXH3_64bits(lock_state->lock_owner->owner,
                                        lock_state->lock_owner->owner_len);
         owner.owner_hi = 0;
+        nfs_claim_owner_set_session(&owner,
+                                    lock_state->lock_owner->client->claim_session_id,
+                                    args->reclaim != 0);
 
         /* NFSv4 and the claim core share UINT64_MAX as the to-EOF sentinel,
          * so the wire length is stored unchanged. */

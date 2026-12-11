@@ -4,6 +4,7 @@
 
 #include "vfs/vfs_procs.h"
 #include "vfs_internal.h"
+#include "vfs_claim.h"
 #include "common/macros.h"
 
 /* Backend claim acquire (the claim-core projection boundary).  The module is
@@ -99,8 +100,25 @@ chimera_vfs_claim_acquire_backend(
     request->claim_acquire.r_conflict_offset = 0;
     request->claim_acquire.r_conflict_length = 0;
     request->claim_acquire.r_conflict_pid    = 0;
-    request->proto_callback                  = callback;
-    request->proto_private_data              = private_data;
+    request->claim_acquire.session_id        = 0;
+    request->claim_acquire.keep_ms           = 0;
+    if (klass == CHIMERA_VFS_CLAIM_KLASS_RANGE &&
+        (module->capabilities & CHIMERA_VFS_CAP_CLAIM_SESSION)) {
+        struct chimera_vfs_state *vs = thread->vfs->vfs_state;
+
+        request->claim_acquire.session_id = owner->session_id;
+        request->claim_acquire.keep_ms    = vs ? vs->keep_ms : 0;
+        if (owner->flags & CHIMERA_CLAIM_OWNER_RECLAIM) {
+            request->claim_acquire.flags = (uint8_t) (request->claim_acquire.flags |
+                                                      CHIMERA_VFS_CLAIM_RECLAIM);
+        }
+    } else {
+        /* A module that does not keep claims per session sees none of it. */
+        request->claim_acquire.owner.session_id = 0;
+        request->claim_acquire.owner.flags     &= (uint8_t) ~CHIMERA_CLAIM_OWNER_RECLAIM;
+    }
+    request->proto_callback     = callback;
+    request->proto_private_data = private_data;
 
     chimera_vfs_dispatch(request);
 } /* chimera_vfs_claim_acquire_backend */

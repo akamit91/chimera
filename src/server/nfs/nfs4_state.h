@@ -292,6 +292,14 @@ struct nfs_client {
     uint64_t                 client_id;
     uint64_t                 verifier;
     uint64_t                 boot_id;
+    /* The claim session this client's range claims belong to: a hash of the
+     * owner string and verifier, computed once in nfs_client_alloc.  Stable
+     * for a client that reconnects with the same owner and verifier, new for
+     * one that rebooted.  Never 0. */
+    uint64_t                 claim_session_id;
+    /* Set the first time the claim session end is sent for this record, so a
+     * lease expiry followed by a retire sends it once. */
+    _Atomic uint8_t          claim_session_end_sent;
     uint8_t                  owner_string[NFS4_OPAQUE_LIMIT];
     uint16_t                 owner_len;
     /* Not a bitfield: it is set under the client table lock or with no lock
@@ -357,6 +365,22 @@ struct nfs_client {
     _Atomic uint32_t         refcount;
     evpl_mutex_t             lock;
 };
+
+/* Stamp a claim owner with its client's claim session id and, for a reclaim,
+ * the reclaim bit.  The bit is set or cleared so the caller can reuse an owner. */
+static inline void
+nfs_claim_owner_set_session(
+    struct chimera_claim_owner *owner,
+    uint64_t                    session_id,
+    bool                        reclaim)
+{
+    owner->session_id = session_id;
+    if (reclaim) {
+        owner->flags |= CHIMERA_CLAIM_OWNER_RECLAIM;
+    } else {
+        owner->flags &= (uint8_t) ~CHIMERA_CLAIM_OWNER_RECLAIM;
+    }
+} /* nfs_claim_owner_set_session */
 
 struct nfs_open_owner {
     struct nfs_client       *client;       /* borrowed; client outlives owners */
@@ -700,11 +724,21 @@ struct nfs_state_shard {
     uint32_t               free_capacity;
 };
 
+/* Called, outside every state lock, when a running server drops a client whose
+ * claim session may have range claims in the VFS backend.  The server installs
+ * it; unit tests install a counter.  `ctx` is whatever was installed with it. */
+typedef void (*nfs_claim_session_end_fn)(
+    void                      *ctx,
+    struct chimera_vfs_thread *vfs_thread,
+    struct nfs_client         *client);
+
 struct nfs_state_table {
-    struct nfs_state_shard shards[NFS_STATE_NUM_SHARDS];
+    struct nfs_state_shard   shards[NFS_STATE_NUM_SHARDS];
     /* Per-server-instance epoch stamped into every stateid; see
      * nfs4_stateid.h.  Set once at nfs_state_table_init. */
-    uint32_t               epoch;
+    uint32_t                 epoch;
+    nfs_claim_session_end_fn claim_session_end;
+    void                    *claim_session_ctx;
 };
 
 /* Select backend access from the open's retained handles, including after a

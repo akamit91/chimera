@@ -146,7 +146,7 @@ chimera_vfs_bl_post(
 static bool
 chimera_vfs_bl_probe(
     struct chimera_vfs_state *state,
-    uint32_t                  cap,
+    uint64_t                  cap,
     _Atomic uint8_t          *probed,
     _Atomic uint8_t          *answer)
 {
@@ -184,6 +184,21 @@ chimera_vfs_claim_backend_range_capable(struct chimera_vfs_state *state)
     return chimera_vfs_bl_probe(state, CHIMERA_VFS_CAP_CLAIM_RANGE,
                                 &state->range_probed, &state->range_capable);
 } /* chimera_vfs_claim_backend_range_capable */
+
+SYMBOL_EXPORT bool
+chimera_vfs_claim_backend_session_capable(struct chimera_vfs_state *state)
+{
+    return chimera_vfs_bl_probe(state, CHIMERA_VFS_CAP_CLAIM_SESSION,
+                                &state->session_probed, &state->session_capable);
+} /* chimera_vfs_claim_backend_session_capable */
+
+SYMBOL_EXPORT void
+chimera_vfs_claim_set_session_keep_ms(
+    struct chimera_vfs_state *state,
+    uint32_t                  keep_ms)
+{
+    state->keep_ms = keep_ms;
+} /* chimera_vfs_claim_set_session_keep_ms */
 
 SYMBOL_EXPORT void
 chimera_vfs_claim_backend_reeval(
@@ -556,14 +571,49 @@ chimera_vfs_bl_release_report_complete(
     free(r);
 } /* chimera_vfs_bl_release_report_complete */
 
+/* Items that must be selected and dispatched under bl_dispatch_lock: a
+ * RELEASE, so an inline confirm's drain cannot miss it, and a SESSION_END,
+ * so that the drain cannot slip between the selection and the dispatch of a
+ * session end that follows releases still queued.  This orders dispatch
+ * only: it does not stop chimera_vfs_claim_backend_flush_releases, which
+ * pops releases without this lock, nor a delegation thread, from delivering
+ * a release after the session end.  A TICKET must not hold the lock,
+ * because its project_range takes it. */
+static inline bool
+chimera_vfs_bl_work_takes_dispatch_lock(const struct chimera_vfs_bl_work *w)
+{
+    return w && (w->type == CHIMERA_VFS_BL_WORK_RELEASE ||
+                 w->type == CHIMERA_VFS_BL_WORK_SESSION_END);
+} /* chimera_vfs_bl_work_takes_dispatch_lock */
+
+static void
+chimera_vfs_bl_session_end_dispatch(
+    struct chimera_vfs_state *state,
+    uint64_t                  session_id)
+{
+    int i;
+
+    for (i = 0; i < CHIMERA_VFS_MAX_MODULES; i++) {
+        struct chimera_vfs_module *module = state->vfs->modules[i];
+
+        if (module && (module->capabilities & CHIMERA_VFS_CAP_CLAIM_SESSION)) {
+            chimera_vfs_claim_session_end_backend(state->service_thread, module,
+                                                  session_id, NULL, NULL);
+        }
+    }
+} /* chimera_vfs_bl_session_end_dispatch */
+
 SYMBOL_EXPORT void
 chimera_vfs_claim_backend_service(struct chimera_vfs_state *state)
 {
     struct chimera_vfs_file_state *head, *file, *next;
     struct chimera_vfs_bl_work    *w;
-    bool                           is_rel;
+    bool                           locked;
 
-    if (!state || !chimera_vfs_claim_backend_capable(state)) {
+    /* A module that arbitrates ranges but not the cache aggregate still has
+     * queued range releases (and session ends) to deliver. */
+    if (!state || (!chimera_vfs_claim_backend_capable(state) &&
+                   !chimera_vfs_claim_backend_range_capable(state))) {
         return;
     }
 
@@ -616,10 +666,11 @@ chimera_vfs_claim_backend_service(struct chimera_vfs_state *state)
      * the gate before project_range returns, so this loop keeps draining
      * without a doorbell round trip. */
     for (;;) {
-        /* Peek the head's type before committing.  A RELEASE has to be
-         * selected AND dispatched under bl_dispatch_lock, so that an inline
-         * confirm's drain cannot slip between the two and miss it; a TICKET
-         * must NOT hold that lock, because its project_range takes it. */
+        /* Peek the head's type before committing.  A RELEASE or a
+         * SESSION_END has to be selected AND dispatched under
+         * bl_dispatch_lock, so that an inline confirm's drain cannot slip
+         * between the two and miss it; a TICKET must NOT hold that lock,
+         * because its project_range takes it. */
         evpl_mutex_lock(&state->service_lock);
         if (state->work_confirming) {
             /* A confirm is in flight; its completion resumes the drain. */
@@ -627,14 +678,14 @@ chimera_vfs_claim_backend_service(struct chimera_vfs_state *state)
             break;
         }
         w      = state->work_head;
-        is_rel = w && w->type == CHIMERA_VFS_BL_WORK_RELEASE;
+        locked = chimera_vfs_bl_work_takes_dispatch_lock(w);
         evpl_mutex_unlock(&state->service_lock);
 
         if (!w) {
             break;
         }
 
-        if (is_rel) {
+        if (locked) {
             evpl_mutex_lock(&state->bl_dispatch_lock);
         }
 
@@ -642,7 +693,7 @@ chimera_vfs_claim_backend_service(struct chimera_vfs_state *state)
          * Only take it if it still matches what we prepared for. */
         evpl_mutex_lock(&state->service_lock);
         w = state->work_head;
-        if (w && (w->type == CHIMERA_VFS_BL_WORK_RELEASE) != is_rel) {
+        if (w && chimera_vfs_bl_work_takes_dispatch_lock(w) != locked) {
             w = NULL;
         }
         if (w) {
@@ -658,7 +709,7 @@ chimera_vfs_claim_backend_service(struct chimera_vfs_state *state)
         evpl_mutex_unlock(&state->service_lock);
 
         if (!w) {
-            if (is_rel) {
+            if (locked) {
                 evpl_mutex_unlock(&state->bl_dispatch_lock);
             }
             continue;
@@ -702,6 +753,10 @@ chimera_vfs_claim_backend_service(struct chimera_vfs_state *state)
                 evpl_mutex_unlock(&state->bl_dispatch_lock);
                 break;
             }
+            case CHIMERA_VFS_BL_WORK_SESSION_END:
+                chimera_vfs_bl_session_end_dispatch(state, w->session_id);
+                evpl_mutex_unlock(&state->bl_dispatch_lock);
+                break;
         } /* switch */
         free(w);
     }
@@ -811,6 +866,9 @@ chimera_vfs_bl_range_complete(
         evpl_mutex_lock(&file->lock);
         old_token            = claim->backend_token;
         claim->backend_token = token;
+        /* A reclaim is one-shot.  A later carve or regrant copies this
+         * claim's owner and must not ask the backend to reclaim again. */
+        claim->owner.flags &= (uint8_t) ~CHIMERA_CLAIM_OWNER_RECLAIM;
         if (old_token && old_token != token) {
             /* A re-projection of a claim the backend already granted (a lock
              * upgrade re-confirms the same claim record) must retire the
@@ -1363,6 +1421,24 @@ chimera_vfs_claim_backend_release_token_wait(
     chimera_vfs_bl_work_enqueue(state, work);
     return true;
 } /* chimera_vfs_claim_backend_release_token_wait */
+
+SYMBOL_EXPORT void
+chimera_vfs_claim_backend_session_end(
+    struct chimera_vfs_state *state,
+    uint64_t                  session_id)
+{
+    struct chimera_vfs_bl_work *work;
+
+    if (!state || !session_id || !chimera_vfs_claim_backend_session_capable(state)) {
+        return;
+    }
+
+    work = calloc(1, sizeof(*work));
+    chimera_vfs_abort_if(!work, "out of memory queueing a claim session end");
+    work->type       = CHIMERA_VFS_BL_WORK_SESSION_END;
+    work->session_id = session_id;
+    chimera_vfs_bl_work_enqueue(state, work);
+} /* chimera_vfs_claim_backend_session_end */
 
 SYMBOL_EXPORT void
 chimera_vfs_claim_backend_release_token(

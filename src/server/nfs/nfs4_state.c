@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <xxhash.h>
 
 #include "nfs4_state.h"
 #include "nfs4_callback.h"
@@ -139,6 +140,9 @@ nfs_state_table_init(
 
     table->epoch = ((uint32_t) node_id << 16) |
         ((boot & 0x7FFFu) << 1) | 1u;
+
+    table->claim_session_end = NULL;
+    table->claim_session_ctx = NULL;
 } /* nfs_state_table_init */
 
 void
@@ -649,7 +653,12 @@ nfs_client_alloc(
         owner_len = NFS4_OPAQUE_LIMIT;
     }
     memcpy(c->owner_string, owner_string, owner_len);
-    c->owner_len = owner_len;
+    c->owner_len        = owner_len;
+    c->claim_session_id = XXH3_64bits_withSeed(c->owner_string, c->owner_len,
+                                               verifier);
+    if (c->claim_session_id == 0) {
+        c->claim_session_id = 1;
+    }
     atomic_init(&c->refcount, 1);
     evpl_mutex_init(&c->lock, NULL);
     return c;
@@ -773,6 +782,25 @@ layout_state_destroy_locked(
     struct nfs_state_table    *table,
     struct chimera_vfs_thread *vfs_thread);
 
+/* Tell the claim-session hook this client is gone, once.  The caller holds no
+ * lock: the hook takes the client-table lock. */
+static void
+nfs_client_claim_session_end(
+    struct nfs_client         *client,
+    struct nfs_state_table    *table,
+    struct chimera_vfs_thread *vfs_thread)
+{
+    if (!table || !table->claim_session_end || client->claim_session_id == 0) {
+        return;
+    }
+
+    if (atomic_exchange(&client->claim_session_end_sent, 1)) {
+        return;
+    }
+
+    table->claim_session_end(table->claim_session_ctx, vfs_thread, client);
+} /* nfs_client_claim_session_end */
+
 void
 nfs_client_destroy(
     struct nfs_client         *client,
@@ -851,6 +879,12 @@ nfs_client_destroy(
 
     evpl_mutex_unlock(&client->lock);
 
+    /* The shutdown path (synchronous) keeps the session's claims, see
+     * nfs_client_destroy_keep_claims; every other destroy ends the session. */
+    if (!synchronous) {
+        nfs_client_claim_session_end(client, table, vfs_thread);
+    }
+
     nfs_client_put(client);
 } /* nfs_client_destroy */
 
@@ -913,6 +947,8 @@ nfs_client_expire_state(
      * channel free to it rather than freeing in-line. */
     nfs4_cb_path_teardown(&client->cb_path, false);
     evpl_mutex_unlock(&client->lock);
+
+    nfs_client_claim_session_end(client, table, vfs_thread);
 } /* nfs_client_expire_state */
 
 struct nfs_open_owner *

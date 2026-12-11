@@ -720,6 +720,110 @@ test_claim_retry_maps_to_delay(void)
     printf("ok: claim_retry_maps_to_delay\n");
 } /* test_claim_retry_maps_to_delay */
 
+static void
+test_claim_session_id(void)
+{
+    struct nfs_client *a = nfs_client_alloc(1, "client-a", 8, 0x1111, 1);
+    struct nfs_client *b = nfs_client_alloc(2, "client-a", 8, 0x1111, 1);
+    struct nfs_client *c = nfs_client_alloc(3, "client-a", 8, 0x2222, 1);
+    struct nfs_client *d = nfs_client_alloc(4, "client-b", 8, 0x1111, 1);
+
+    CHECK(a->claim_session_id != 0);
+    /* Same owner and verifier: the same id, whatever the client id. */
+    CHECK(a->claim_session_id == b->claim_session_id);
+    /* A rebooted client (new verifier) and another client differ. */
+    CHECK(a->claim_session_id != c->claim_session_id);
+    CHECK(a->claim_session_id != d->claim_session_id);
+
+    nfs_client_put(a);
+    nfs_client_put(b);
+    nfs_client_put(c);
+    nfs_client_put(d);
+    printf("ok: claim_session_id\n");
+} /* test_claim_session_id */
+
+static void
+test_claim_owner_set_session(void)
+{
+    struct chimera_claim_owner owner;
+
+    memset(&owner, 0, sizeof(owner));
+
+    nfs_claim_owner_set_session(&owner, 42, true);
+    CHECK(owner.session_id == 42);
+    CHECK((owner.flags & CHIMERA_CLAIM_OWNER_RECLAIM) != 0);
+
+    nfs_claim_owner_set_session(&owner, 42, false);
+    CHECK(owner.session_id == 42);
+    CHECK((owner.flags & CHIMERA_CLAIM_OWNER_RECLAIM) == 0);
+    printf("ok: claim_owner_set_session\n");
+} /* test_claim_owner_set_session */
+
+static int      end_calls;
+static uint64_t end_last_id;
+static void    *end_last_ctx;
+
+static void
+count_session_end(
+    void                      *ctx,
+    struct chimera_vfs_thread *vfs_thread,
+    struct nfs_client         *client)
+{
+    (void) vfs_thread;
+    end_calls++;
+    end_last_id  = client->claim_session_id;
+    end_last_ctx = ctx;
+} /* count_session_end */
+
+static void
+test_claim_session_end_hook(void)
+{
+    struct nfs_state_table table;
+    struct nfs_client     *c;
+    uint64_t               id;
+    int                    token = 0;
+
+    nfs_state_table_init(&table, 1);
+    table.claim_session_end = count_session_end;
+    table.claim_session_ctx = &token;
+    end_calls               = 0;
+
+    /* Lease expiry sends the end once, and the later retire sends nothing. */
+    c  = nfs_client_alloc(1, "owner-a", 7, 0x10, 1);
+    id = c->claim_session_id;
+    nfs_client_expire_state(c, &table, NULL);
+    CHECK(end_calls == 1);
+    CHECK(end_last_id == id);
+    CHECK(end_last_ctx == &token);
+    nfs_client_destroy(c, &table, NULL, false);
+    CHECK(end_calls == 1);
+
+    /* A destroy with no earlier expiry (DESTROY_CLIENTID) sends it once. */
+    c = nfs_client_alloc(2, "owner-b", 7, 0x10, 1);
+    nfs_client_destroy(c, &table, NULL, false);
+    CHECK(end_calls == 2);
+
+    /* A synchronous destroy is the shutdown path and never sends it. */
+    c = nfs_client_alloc(3, "owner-c", 7, 0x10, 1);
+    nfs_client_destroy(c, &table, NULL, true);
+    CHECK(end_calls == 2);
+
+    /* A client with no session id has nothing to end. */
+    c                   = nfs_client_alloc(4, "owner-d", 7, 0x10, 1);
+    c->claim_session_id = 0;
+    nfs_client_destroy(c, &table, NULL, false);
+    CHECK(end_calls == 2);
+
+    /* No hook installed: a plain destroy must not crash. */
+    table.claim_session_end = NULL;
+    c                       = nfs_client_alloc(5, "owner-e", 7, 0x10, 1);
+    nfs_client_destroy(c, &table, NULL, false);
+    CHECK(end_calls == 2);
+
+    nfs_state_table_free(&table, NULL);
+    printf("ok: claim_session_end_hook\n");
+} /* test_claim_session_end_hook */
+
 int
 main(
     int   argc,
@@ -741,6 +845,10 @@ main(
 
     test_locku_gate_vs_lock_pin();
     test_claim_retry_maps_to_delay();
+    test_claim_session_id();
+    test_claim_owner_set_session();
+    test_claim_session_end_hook();
+
     printf("PASS: all state table tests\n");
     return 0;
 } /* main */
