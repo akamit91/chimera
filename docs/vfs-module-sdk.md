@@ -214,7 +214,14 @@ expiring, still arrive as `CLAIM_RELEASE`.  The
 version also adds the result `CHIMERA_VFS_ERETRY`, which a range acquire may
 return to say that no decision can be made yet: the claim is denied with the
 retry flag set on the conflict, a blocking acquire is not requeued, and the
-protocol layer decides when to ask again.  Registration refuses a module
+protocol layer decides when to ask again.  `claim_acquire` also carries
+`open_hint`, the open handle of the protocol request that took the lock
+(NFSv4 LOCK, including a reclaim), so a module that locks through an open
+need not open the file again.  It is NULL when the caller has none, such as a
+lock test, a re-claim of the remainder of a partly unlocked range, or a
+protocol without an open, and a module must then open the file itself for the
+call.  It is valid only until the request completes, and a module must not
+keep it.  Registration refuses a module
 built against any other SDK version, so all modules must be rebuilt.
 
 ## Windows-identity ACLs (`CHIMERA_VFS_CAP_ACL_WINDOWS`)

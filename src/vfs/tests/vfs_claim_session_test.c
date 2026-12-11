@@ -57,6 +57,7 @@ struct shim_rec {
     uint32_t               acq_keep_ms;
     uint64_t               acq_owner_session_id;
     uint8_t                acq_owner_flags;
+    void                  *acq_open_hint;
     /* The status the next acquire returns; CHIMERA_VFS_OK delegates to memfs. */
     enum chimera_vfs_error answer;
     /* The status a claim session end returns. */
@@ -114,6 +115,7 @@ claimmod_dispatch(
         shim.acq_keep_ms          = request->claim_acquire.keep_ms;
         shim.acq_owner_session_id = request->claim_acquire.owner.session_id;
         shim.acq_owner_flags      = request->claim_acquire.owner.flags;
+        shim.acq_open_hint        = request->claim_acquire.open_hint;
         if (shim.answer != CHIMERA_VFS_OK) {
             request->claim_acquire.r_granted = 0;
             request->status                  = shim.answer;
@@ -363,6 +365,28 @@ acquire_range(
                               false, false, acq_cb, NULL, out);
     assert(out->fired);
 } /* acquire_range */
+
+/* The same, for a caller that has an open handle at hand. */
+static void
+acquire_range_hint(
+    struct env                         *env,
+    struct chimera_vfs_claim           *claim,
+    struct chimera_vfs_pending_acquire *ticket,
+    const struct chimera_claim_owner   *owner,
+    uint64_t                            offset,
+    uint64_t                            length,
+    struct chimera_vfs_open_handle     *hint,
+    struct acq                         *out)
+{
+    memset(claim, 0, sizeof(*claim));
+    memset(ticket, 0, sizeof(*ticket));
+    memset(out, 0, sizeof(*out));
+    chimera_vfs_claim_init_range(claim, true, false, offset, length, owner);
+    claim->open_hint = hint;
+    chimera_vfs_claim_acquire(env->thread, env->vfs->vfs_state, env->file, claim, ticket,
+                              false, false, acq_cb, NULL, out);
+    assert(out->fired);
+} /* acquire_range_hint */
 
 static void
 init_nfs_owner(
@@ -779,6 +803,38 @@ test_release_keep(void)
     env_close(&env);
 } /* test_release_keep */
 
+static void
+test_open_hint_reaches_the_backend(void)
+{
+    struct env                         env;
+    struct chimera_claim_owner         owner;
+    struct chimera_vfs_claim           claim, claim2, claim3;
+    struct chimera_vfs_pending_acquire ticket, ticket2, ticket3;
+    struct acq                         a, b, c;
+
+    fprintf(stderr, "\ntest_open_hint_reaches_the_backend\n");
+    env_open(&env, CAPS_SESSION);
+    init_nfs_owner(&owner, 1, 1);
+
+    acquire_range_hint(&env, &claim, &ticket, &owner, 0, 10, env.handle, &a);
+    CHECK(a.result == CHIMERA_CLAIM_GRANTED, "the acquire with a hint is granted");
+    CHECK(shim.acq_open_hint == (void *) env.handle, "the backend sees the open handle");
+    CHECK(claim.open_hint == NULL, "the claim holds no hint once the acquire is done");
+
+    acquire_range(&env, &claim2, &ticket2, &owner, 20, 10, &b);
+    CHECK(b.result == CHIMERA_CLAIM_GRANTED, "the acquire without a hint is granted");
+    CHECK(shim.acq_open_hint == NULL, "no hint is passed when the caller has none");
+
+    shim.answer = CHIMERA_VFS_EIO;
+    acquire_range_hint(&env, &claim3, &ticket3, &owner, 40, 10, env.handle, &c);
+    CHECK(c.result == CHIMERA_CLAIM_DENIED, "a refused acquire with a hint is denied");
+    shim.answer = CHIMERA_VFS_OK;
+
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &claim);
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &claim2);
+    env_close(&env);
+} /* test_open_hint_reaches_the_backend */
+
 int
 main(
     int    argc,
@@ -794,6 +850,7 @@ main(
     test_session_end_is_only_for_capable_backends();
     test_session_end_error_does_not_stall();
     test_release_keep();
+    test_open_hint_reaches_the_backend();
 
     fprintf(stderr, "All claim session tests passed!\n");
     return 0;

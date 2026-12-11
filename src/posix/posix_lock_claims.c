@@ -491,7 +491,7 @@ chimera_posix_lock_probe_exec(
         ctx->handle->fh, (uint8_t) ctx->handle->fh_len, ctx->handle->fh_hash,
         CHIMERA_VFS_CLAIM_KLASS_RANGE, 0, 0,
         ctx->exclusive, ctx->flags, ctx->whence, ctx->offset, ctx->length,
-        &ctx->owner, 0, NULL, NULL,
+        &ctx->owner, 0, NULL, NULL, NULL,
         chimera_posix_lock_probe_cb, ctx);
 } /* chimera_posix_lock_probe_exec */
 

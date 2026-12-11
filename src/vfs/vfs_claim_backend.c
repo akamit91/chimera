@@ -444,7 +444,7 @@ chimera_vfs_bl_step(
             CHIMERA_VFS_CLAIM_KLASS_AGGREGATE, rev, deny,
             /* exclusive */ 0, /* flags */ 0, SEEK_SET,
             /* offset */ 0, /* length */ 0,
-            &state->node_owner, prev_token,
+            &state->node_owner, prev_token, NULL,
             chimera_vfs_claim_backend_recall, state,
             chimera_vfs_bl_acquire_complete, op);
     } else {
@@ -833,6 +833,9 @@ chimera_vfs_bl_range_complete(
 
     free(op);
 
+    /* The hint was only good for the backend call that just completed. */
+    claim->open_hint = NULL;
+
     /* Resume the serial lane before the callback runs: the callback is
      * protocol code that can take arbitrary locks, and nothing it does
      * needs the lane held. */
@@ -974,7 +977,7 @@ chimera_vfs_claim_backend_project_range(
         (claim->used & CHIMERA_CLAIM_LW) ? 1 : 0,
         ticket->wait ? CHIMERA_VFS_CLAIM_WAIT : 0, SEEK_SET,
         claim->offset, claim->length,
-        &claim->owner, 0,
+        &claim->owner, 0, claim->open_hint,
         chimera_vfs_claim_backend_recall, state,
         chimera_vfs_bl_range_complete, op);
 } /* chimera_vfs_claim_backend_project_range */
@@ -1006,7 +1009,7 @@ chimera_vfs_claim_backend_test_range(
         thread, fh, fh_len, fh_hash,
         CHIMERA_VFS_CLAIM_KLASS_RANGE, 0, 0,
         exclusive, CHIMERA_VFS_CLAIM_TEST, SEEK_SET,
-        offset, length, owner, 0,
+        offset, length, owner, 0, NULL,
         chimera_vfs_claim_backend_recall, state,
         callback, private_data);
 } /* chimera_vfs_claim_backend_test_range */

@@ -161,6 +161,12 @@ struct chimera_vfs_claim {
     struct chimera_claim_owner      owner;
     struct chimera_vfs_open_handle *op_handle;  /* HOLDER-circle anchor for
                                                  *  own-handle self-ops      */
+    struct chimera_vfs_open_handle *open_hint;  /* Transient: the caller's open
+                                                *  handle for the file, set
+                                                *  just before a RANGE acquire
+                                                *  and cleared when it
+                                                *  completes.  Not the anchor
+                                                *  above.                    */
 
     /* Holder-lite: the same open's cache grant, when this ACCESS claim's
      * open also holds one.  Replaces the old own_lease_key / cb_private

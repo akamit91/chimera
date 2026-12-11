@@ -2172,6 +2172,7 @@ chimera_vfs_claim_range_replace_common(
                 left->offset        = cur_off;
                 left->length        = offset - cur_off;
                 left->backend_token = 0;
+                left->open_hint     = NULL;
                 left->prev          = NULL;
                 left->next          = NULL;
                 chimera_vfs_claim_link_locked(file, left);
@@ -2184,6 +2185,7 @@ chimera_vfs_claim_range_replace_common(
                 right->length = (cur_len == UINT64_MAX) ? UINT64_MAX
                     : (cur_off + cur_len) - carve_end;
                 right->backend_token = 0;
+                right->open_hint     = NULL;
                 right->prev          = NULL;
                 right->next          = NULL;
                 chimera_vfs_claim_link_locked(file, right);

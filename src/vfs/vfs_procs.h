@@ -1466,6 +1466,7 @@ chimera_vfs_claim_acquire_backend(
     uint64_t                               length,
     const struct chimera_claim_owner      *owner,
     uint64_t                               prev_token,
+    struct chimera_vfs_open_handle        *open_hint,
     void (                                *recall_cb )(
         void          *recall_arg,
         const uint8_t *fh,

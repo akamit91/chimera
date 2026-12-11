@@ -1242,6 +1242,12 @@ chimera_nfs4_lock(
         rl->claim.revoked_cb  = nfs_client_lease_revoked_cb;
         rl->claim.cb_private  = lock_state->lock_owner->client;
 
+        /* The open the lock came in on, for a backend that locks through an
+         * open.  The lock state holds its own reference on the handle and the
+         * request holds the lock state, so it outlives the acquire.  A reclaim
+         * LOCK carries an open stateid too, so it has one as well. */
+        rl->claim.open_hint = handle;
+
         /* Pin the lock_state until chimera_nfs4_lock_granted or the DENIED
          * or DELAY path drops it, so a FREE_STATEID cannot destroy it while
          * this LOCK's claim is in flight: the Linux client reuses a lock-owner

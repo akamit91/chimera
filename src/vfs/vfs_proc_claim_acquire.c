@@ -52,6 +52,7 @@ chimera_vfs_claim_acquire_backend(
     uint64_t                               length,
     const struct chimera_claim_owner      *owner,
     uint64_t                               prev_token,
+    struct chimera_vfs_open_handle        *open_hint,
     void (                                *recall_cb )(
         void          *recall_arg,
         const uint8_t *fh,
@@ -80,6 +81,11 @@ chimera_vfs_claim_acquire_backend(
         return;
     }
 
+    /* The hint is a RANGE-only field. */
+    if (klass != CHIMERA_VFS_CLAIM_KLASS_RANGE) {
+        open_hint = NULL;
+    }
+
     request->opcode                          = CHIMERA_VFS_OP_CLAIM_ACQUIRE;
     request->complete                        = chimera_vfs_claim_acquire_backend_complete;
     request->claim_acquire.klass             = klass;
@@ -92,6 +98,7 @@ chimera_vfs_claim_acquire_backend(
     request->claim_acquire.length            = length;
     request->claim_acquire.owner             = *owner;
     request->claim_acquire.prev_token        = prev_token;
+    request->claim_acquire.open_hint         = open_hint;
     request->claim_acquire.recall_cb         = recall_cb;
     request->claim_acquire.recall_arg        = recall_arg;
     request->claim_acquire.r_token           = 0;
