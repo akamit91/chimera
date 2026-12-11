@@ -21,6 +21,7 @@
 #include "nfs4_state.h"
 #include "nfs4_stateid.h"
 #include "nfs4_layout_table.h"
+#include "nfs4_status.h"
 
 /* assert(3) compiles to a no-op under NDEBUG (Release builds), which
  * triggers -Werror=unused-but-set-variable for inputs only consumed by
@@ -702,6 +703,23 @@ test_locku_gate_vs_lock_pin(void)
     printf("ok: locku_gate_vs_lock_pin\n");
 } /* test_locku_gate_vs_lock_pin */
 
+static void
+test_claim_retry_maps_to_delay(void)
+{
+    struct chimera_vfs_claim_conflict c;
+
+    memset(&c, 0, sizeof(c));
+    CHECK(chimera_nfs4_claim_denied_status(&c) == NFS4ERR_DENIED);
+    CHECK(chimera_nfs4_claim_denied_status(NULL) == NFS4ERR_DENIED);
+
+    c.retry = 1;
+    CHECK(chimera_nfs4_claim_denied_status(&c) == NFS4ERR_DELAY);
+
+    /* LOCKT, and every other op, maps the VFS error the same way. */
+    CHECK(chimera_nfs4_errno_to_nfsstat4(CHIMERA_VFS_ERETRY) == NFS4ERR_DELAY);
+    printf("ok: claim_retry_maps_to_delay\n");
+} /* test_claim_retry_maps_to_delay */
+
 int
 main(
     int   argc,
@@ -722,6 +740,7 @@ main(
     test_layout_stateid_epoch_and_refcount();
 
     test_locku_gate_vs_lock_pin();
+    test_claim_retry_maps_to_delay();
     printf("PASS: all state table tests\n");
     return 0;
 } /* main */

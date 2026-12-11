@@ -614,7 +614,8 @@ chimera_nfs4_lock_complete_run(
         return;
     }
 
-    /* DENIED (or wait=false BREAKING): discard the half-built range claim. */
+    /* DENIED, DELAY (retry) or wait=false BREAKING: discard the half-built
+     * range claim. */
     chimera_vfs_state_put(vfs_state, rl->file_state);
     free(rl);
 
@@ -632,22 +633,26 @@ chimera_nfs4_lock_complete_run(
                                 table, req->thread->vfs_thread);
     req->nfs_state_ref = NULL;
 
-    res->status        = NFS4ERR_DENIED;
-    res->denied.offset = conflict ? conflict->offset : 0;
-    /* conflict->length already uses UINT64_MAX for a to-EOF holder. */
-    res->denied.length = conflict ? conflict->length : UINT64_MAX;
-    /* WRITE_LT iff the holder writes: a write delegation (CW) must report
-     * WRITE_LT though it holds no LW. */
-    res->denied.locktype = (conflict &&
-                            (conflict->used & (CHIMERA_CLAIM_W |
-                                               CHIMERA_CLAIM_CW |
-                                               CHIMERA_CLAIM_LW))) ?
-        WRITE_LT : READ_LT;
-    /* Name the conflicting holder (RFC 7530 §16.10.5): clientid directly,
-     * owner byte-string reconstructed from the claim's owner hash. */
-    nfs4_fill_denied_owner(&req->thread->shared->nfs4_shared_clients,
-                           conflict, &res->denied.owner,
-                           req->encoding->dbuf);
+    res->status = chimera_nfs4_claim_denied_status(conflict);
+
+    /* DELAY carries no holder: nobody holds the range. */
+    if (res->status == NFS4ERR_DENIED) {
+        res->denied.offset = conflict ? conflict->offset : 0;
+        /* conflict->length already uses UINT64_MAX for a to-EOF holder. */
+        res->denied.length = conflict ? conflict->length : UINT64_MAX;
+        /* WRITE_LT iff the holder writes: a write delegation (CW) must
+         * report WRITE_LT though it holds no LW. */
+        res->denied.locktype = (conflict &&
+                                (conflict->used & (CHIMERA_CLAIM_W |
+                                                   CHIMERA_CLAIM_CW |
+                                                   CHIMERA_CLAIM_LW))) ?
+            WRITE_LT : READ_LT;
+        /* Name the conflicting holder (RFC 7530 §16.10.5): clientid directly,
+         * owner byte-string reconstructed from the claim's owner hash. */
+        nfs4_fill_denied_owner(&req->thread->shared->nfs4_shared_clients,
+                               conflict, &res->denied.owner,
+                               req->encoding->dbuf);
+    }
     chimera_nfs4_lock_finish(req, res->status);
 } /* chimera_nfs4_lock_complete_run */
 
@@ -1235,9 +1240,9 @@ chimera_nfs4_lock(
         rl->claim.cb_private  = lock_state->lock_owner->client;
 
         /* Pin the lock_state until chimera_nfs4_lock_granted or the DENIED
-         * path drops it, so a FREE_STATEID cannot destroy it while this
-         * LOCK's claim is in flight: the Linux client reuses a lock-owner as
-         * soon as it frees its stateid, and under nconnect that FREE can land
+         * or DELAY path drops it, so a FREE_STATEID cannot destroy it while
+         * this LOCK's claim is in flight: the Linux client reuses a lock-owner
+         * as soon as it frees its stateid, and under nconnect that FREE can land
          * after this LOCK re-established the same stateid.  The pin also
          * keeps a second LOCK on this state from carving range_leases while
          * this one's carve and regrant are running.  A failed pin means
