@@ -40,9 +40,8 @@ struct nfs4_range_lease {
      * the lease is released or cut. */
     uint64_t                          *carried;
     uint32_t                           n_carried;
-    /* Set while a downgrade gives this remainder its own backend record;
-     * see chimera_nfs4_lock_complete_run and chimera_nfs4_regrant_start in
-     * nfs4_proc_lock.c. */
+    /* Set while a downgrade or a partial unlock gives this remainder its own
+     * backend record; see struct nfs4_regrant. */
     struct nfs4_regrant               *regrant;
     bool                               regrant_failed;
 };
@@ -98,6 +97,88 @@ void
 nfs4_range_lease_drop_carried_wait(
     struct chimera_vfs_state        *vfs_state,
     struct nfs4_range_lease         *rl,
+    struct chimera_vfs_release_wait *wait);
+
+/* A change to an owner's coverage that leaves remainder ranges: a downgrade
+ * (the exclusive remainders of the grants a shared LOCK partly covers) or a
+ * partial LOCKU (every remainder of the intervals the unlock cuts).  The
+ * backend records of the old grants still name the whole old extent, and the
+ * remainders are held node-locally until they have records of their own.  So
+ * each remainder is confirmed with the backend in place, and the old records
+ * are released only once every one of them has answered: no byte is ever left
+ * without a backend record.  The caller replies after nfs4_regrant_finish. */
+struct nfs4_regrant {
+    struct chimera_vfs_thread *vfs_thread;
+    struct chimera_vfs_state  *vfs_state;
+    struct nfs_lock_state     *lock_state;
+    /* Lease that adopts the old records when a remainder is refused.  When
+     * NULL, the first remainder that survives does; with none left they are
+     * released. */
+    struct nfs4_range_lease   *rl;
+    /* Remainders that need a backend record of their own. */
+    struct nfs4_range_lease  **piece;
+    int                        n_piece;
+    /* Old backend records, released once every remainder holds its own. */
+    uint64_t                  *retire;
+    int                        n_retire;
+    /* Projections still in flight, plus a guard held while they start. */
+    int                        pending;
+    /* Called once, on any thread, when every projection has answered. */
+    void                       (                    *done )(
+        struct nfs4_regrant *g,
+        void                *arg);
+    void                      *done_arg;
+};
+
+/* A regrant with room for `n_piece_max` remainders, or NULL when out of memory. */
+SYMBOL_EXPORT struct nfs4_regrant *
+nfs4_regrant_new(
+    struct chimera_vfs_thread *vfs_thread,
+    struct chimera_vfs_state  *vfs_state,
+    struct nfs_lock_state     *lock_state,
+    struct nfs4_range_lease   *rl,
+    int                        n_piece_max);
+
+SYMBOL_EXPORT void
+nfs4_regrant_free(
+    struct nfs4_regrant *g);
+
+/* Queue an old backend record for release at the finish.  False when out of
+ * memory, and the caller keeps the record. */
+SYMBOL_EXPORT bool
+nfs4_regrant_retire(
+    struct nfs4_regrant *g,
+    uint64_t             token);
+
+/* Confirm every remainder with the backend, then call g->done. */
+SYMBOL_EXPORT void
+nfs4_regrant_start(
+    struct nfs4_regrant *g);
+
+/* Run once g->done has fired, on the thread that replies.  Drops a refused
+ * remainder, then releases the old records, counted against `wait` when one
+ * is given, or keeps them when a remainder was refused.  Frees `g`. */
+SYMBOL_EXPORT void
+nfs4_regrant_finish(
+    struct nfs4_regrant             *g,
+    struct chimera_vfs_release_wait *wait);
+
+/* Unlock [start, end) (end == UINT64_MAX => to EOF) from every interval of the
+ * lock-state's owner it overlaps, without leaving a byte unbacked: each
+ * remainder gets a backend record of its own before the old one is released.
+ * The caller holds the LOCKU pin of the lock state.  Backend releases of
+ * wholly unlocked intervals are counted against `wait`.
+ *
+ * Returns NULL when nothing is left to confirm.  Otherwise the caller sets
+ * g->done, calls nfs4_regrant_start, and calls nfs4_regrant_finish when done
+ * has fired. */
+SYMBOL_EXPORT struct nfs4_regrant *
+nfs4_range_unlock(
+    struct chimera_vfs_thread       *vfs_thread,
+    struct chimera_vfs_state        *vfs_state,
+    struct nfs_lock_state           *lock_state,
+    uint64_t                         start,
+    uint64_t                         end,
     struct chimera_vfs_release_wait *wait);
 
 /*
