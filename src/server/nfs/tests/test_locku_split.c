@@ -46,6 +46,8 @@
 #include "common/macros.h"
 #include "prometheus-c.h"
 
+#include "nfs_common.h"
+#include "nfs4_procs.h"
 #include "nfs4_state.h"
 #include "nfs4_stateid.h"
 #include "nfs4_status.h"
@@ -431,7 +433,8 @@ acquire_range(
 static struct nfs_lock_state *
 make_lock_state(
     struct nfs_state_table *table,
-    struct nfs_client      *client)
+    struct nfs_client      *client,
+    struct stateid4        *lock_sid_out)
 {
     struct nfs_open_owner *oo;
     struct nfs_open_state *os;
@@ -449,6 +452,9 @@ make_lock_state(
     lo = nfs_lock_owner_find_or_create(client, "lockowner-U", 11, &created);
     ls = nfs_lock_state_create(lo, os, NULL, table, &lock_sid);
     CHECK(ls != NULL, "lock state created");
+    if (lock_sid_out) {
+        *lock_sid_out = lock_sid;
+    }
 
     /* The client's hash tables keep their own references to both owners. */
     nfs_lock_owner_put(lo);
@@ -764,7 +770,7 @@ run_scenario(const struct scenario *src)
     nfs_state_table_init(&table, 1);
 
     client = nfs_client_alloc(31, "client-split", 12, 0x7942, 1);
-    ls     = make_lock_state(&table, client);
+    ls     = make_lock_state(&table, client, NULL);
     init_nfs_owner(&owner, 31, 1);
 
     for (i = 0; i < sc.n_lease; i++) {
@@ -913,6 +919,104 @@ run_one(
     run_scenario(&sc);
 } /* run_one */
 
+/* The LOCKU handler against a lock state that a LOCK or another LOCKU holds.
+ * A LOCK that has pinned the state is carving and regranting range leases, so
+ * a LOCKU must not walk them beside it: the handler answers NFS4ERR_DELAY and
+ * leaves the stateid seqid, the ranges and the gate as they were, and the
+ * client retries.  The handler runs on a hand-built request; with
+ * thread.active set the completion only records the status.
+ *
+ * holder 0: a LOCK has the state pinned (locks_inflight);
+ * holder 1: another LOCKU is walking it (locku_inflight). */
+static void
+run_locku_refused(
+    const char *name,
+    int         holder)
+{
+    struct env                        env;
+    struct chimera_server_nfs_shared *shared;
+    struct chimera_server_nfs_thread  thread;
+    struct nfs_request               *req;
+    struct COMPOUND4args              args_compound;
+    struct nfs_argop4                 argop;
+    struct nfs_resop4                *resop;
+    struct nfs_client                *client;
+    struct nfs_lock_state            *ls;
+    struct stateid4                   sid;
+    uint32_t                          seqid;
+
+    fprintf(stderr, "\n%s\n", name);
+    env_open(&env);
+
+    shared = calloc(1, sizeof(*shared));
+    CHECK(shared != NULL, "shared state allocated");
+    nfs_state_table_init(&shared->nfs4_state_table, 1);
+
+    client = nfs_client_alloc(32, "client-refused", 14, 0x7943, 1);
+    ls     = make_lock_state(&shared->nfs4_state_table, client, &sid);
+    seqid  = ls->seqid;
+
+    memset(&thread, 0, sizeof(thread));
+    thread.shared     = shared;
+    thread.vfs_thread = env.thread;
+    thread.vfs        = env.vfs;
+    thread.evpl       = env.evpl;
+    thread.active     = 1;
+
+    req = calloc(1, sizeof(*req));
+    CHECK(req != NULL, "request allocated");
+    memset(&args_compound, 0, sizeof(args_compound));
+    memset(&argop, 0, sizeof(argop));
+    args_compound.num_argarray     = 1;
+    args_compound.argarray         = &argop;
+    req->res_compound.resarray     = calloc(1, sizeof(struct nfs_resop4));
+    req->res_compound.num_resarray = 1;
+    CHECK(req->res_compound.resarray != NULL, "result array allocated");
+    resop = &req->res_compound.resarray[0];
+
+    req->thread        = &thread;
+    req->args_compound = &args_compound;
+    req->minorversion  = 1;
+    req->fhlen         = 4;
+    req->index         = 0;
+
+    argop.argop                = OP_LOCKU;
+    argop.oplocku.locktype     = WRITE_LT;
+    argop.oplocku.seqid        = 0;
+    argop.oplocku.lock_stateid = sid;
+    argop.oplocku.offset       = 0;
+    argop.oplocku.length       = 4;
+
+    if (holder == 0) {
+        CHECK(nfs_lock_state_lock_begin(ls), "a LOCK pins the state");
+    } else {
+        CHECK(nfs_lock_state_locku_begin(ls), "another LOCKU takes the gate");
+    }
+
+    chimera_nfs4_locku(&thread, req, &argop, resop);
+
+    CHECK(resop->oplocku.status == NFS4ERR_DELAY, "LOCKU is answered NFS4ERR_DELAY");
+    CHECK(thread.again == 1, "the compound was completed");
+    CHECK(req->nfs_state_ref == NULL, "the request's state reference is released");
+    CHECK(ls->seqid == seqid, "the lock stateid seqid is untouched");
+    if (holder == 0) {
+        CHECK(!ls->locku_inflight, "the refused LOCKU did not take the gate");
+        nfs_lock_state_lock_end(ls);
+    } else {
+        CHECK(ls->locku_inflight, "the other LOCKU still holds the gate");
+        nfs_lock_state_locku_end(ls);
+    }
+    CHECK(nfs_lock_state_locku_begin(ls), "the gate is free once the holder is done");
+    nfs_lock_state_locku_end(ls);
+
+    nfs_client_destroy(client, &shared->nfs4_state_table, env.thread, true);
+    nfs_state_table_free(&shared->nfs4_state_table, env.thread);
+    free(req->res_compound.resarray);
+    free(req);
+    free(shared);
+    env_close(&env);
+} /* run_locku_refused */
+
 int
 main(
     int    argc,
@@ -921,6 +1025,9 @@ main(
     struct scenario sc;
 
     chimera_log_init();
+
+    run_locku_refused("LOCKU is refused with DELAY while a LOCK has the state pinned", 0);
+    run_locku_refused("LOCKU is refused with DELAY while another LOCKU walks the state", 1);
 
     run_one("unlock the middle: both remainders are recorded before the old one goes",
             3, 5, 0, 10, true, 0, true,
