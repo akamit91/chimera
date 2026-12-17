@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 #include "nfs4_xdr.h"
+#include "common/export.h"
 
 struct chimera_server_nfs_thread;
 struct nfs_client;
@@ -178,6 +179,15 @@ void nfs4_cb_probe_park(
  * acquirer can proceed.
  */
 void nfs4_cb_recall(
+    struct nfs_delegation *deleg);
+
+/*
+ * Move `deleg` from ACTIVE back to RECALLING so its recall can be sent again.
+ * Only while the claim is held and breaking: a returned (RETURNED) or revoked
+ * delegation is left as it is.  Returns whether the state moved; the caller
+ * then queues the recall.
+ */
+SYMBOL_EXPORT bool nfs4_cb_recall_rearm(
     struct nfs_delegation *deleg);
 
 /*
