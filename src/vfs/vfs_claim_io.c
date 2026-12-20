@@ -1150,7 +1150,17 @@ chimera_vfs_io_cover_try(
         return;
     }
 
-    if (file->bl_state == CHIMERA_VFS_BL_HELD &&
+    /* An escalation (more used bits, or deny bits) names the token it replaces
+     * in prev_token.  The backend swaps it only when it grants the replacement;
+     * a refused or waiting answer keeps the old one (see
+     * chimera_vfs_bl_acquire_complete).  So a read need inside the held bits
+     * may ride the old token while the escalation is in flight (bl_token != 0
+     * tells it from a first acquire).  A write need may not: the answer can
+     * install a deny, or come back without W, so it waits for it.  A token
+     * that a recall drains or a release drops covers nothing. */
+    if (((file->bl_state == CHIMERA_VFS_BL_HELD) ||
+         (file->bl_state == CHIMERA_VFS_BL_ACQUIRING && file->bl_token != 0 &&
+          !(need & CHIMERA_CLAIM_W))) &&
         (file->bl_held_used & need) == need) {
         /* Covered.  A holding operation is counted in: the target now
          * includes the bits, so the token stays until the operation has given
@@ -1197,7 +1207,8 @@ chimera_vfs_io_cover_try(
         return;
     }
 
-    /* Not covered (none, acquiring, recalling, or a token without the bits).
+    /* Not covered (a first acquire, an escalation and a need with W, recalling,
+     * releasing, or a token without the bits).
      * The bound runs from the first park and is tested at every resume; the
      * idle sweep resumes every parked request, so no timer is needed. */
     if (request->io_cover_bound_ms != CHIMERA_VFS_COVER_UNBOUNDED) {

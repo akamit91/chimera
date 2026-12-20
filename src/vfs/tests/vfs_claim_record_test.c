@@ -4764,6 +4764,203 @@ test_cover_wait_refused_is_eacces(void)
     env_close(&env);
 } /* test_cover_wait_refused_is_eacces */
 
+/* Read the token state and the held bits under the file lock. */
+static enum chimera_vfs_backend_lease_state
+file_bl_state(
+    struct env *env,
+    uint8_t    *held_used,
+    uint64_t   *token)
+{
+    enum chimera_vfs_backend_lease_state st;
+
+    evpl_mutex_lock(&env->file->lock);
+    st = env->file->bl_state;
+    if (held_used) {
+        *held_used = env->file->bl_held_used;
+    }
+    if (token) {
+        *token = env->file->bl_token;
+    }
+    evpl_mutex_unlock(&env->file->lock);
+    return st;
+} /* file_bl_state */
+
+static void
+test_cover_wait_escalation_keeps_the_held_cover(void)
+{
+    struct env       env;
+    struct cw_result r = { 0 }, w1 = { 0 }, rw = { 0 };
+    uint8_t          used;
+    uint64_t         token;
+
+    fprintf(stderr, "\ntest_cover_wait_escalation_keeps_the_held_cover\n");
+    arb_reset();
+    env_open(&env, CAPS_RECORD);
+    env.vfs->vfs_state->implicit_idle_ms = 3600 * 1000;
+
+    cw_start(&env, &r, CHIMERA_CLAIM_R, CHIMERA_VFS_COVER_UNBOUNDED);
+    WAIT_FOR(env.evpl, atomic_load(&r.fired), "the read cover to answer");
+    CHECK(file_bl_state(&env, &used, &token) == CHIMERA_VFS_BL_HELD &&
+          used == CHIMERA_CLAIM_R, "the token is held with R");
+
+    /* The escalation to R|W stays in flight at the backend. */
+    arb_defer_token_next();
+    cw_start(&env, &rw, CHIMERA_CLAIM_R | CHIMERA_CLAIM_W, CHIMERA_VFS_COVER_UNBOUNDED);
+    WAIT_FOR(env.evpl, arb_deferred != NULL, "the escalation to reach the backend");
+    CHECK(file_bl_state(&env, &used, &token) == CHIMERA_VFS_BL_ACQUIRING,
+          "the token is escalating");
+    CHECK(token != 0 && used == CHIMERA_CLAIM_R, "and still names the old token and its bits");
+
+    /* A need inside the held bits is covered without waiting. */
+    cw_start(&env, &r, CHIMERA_CLAIM_R, CHIMERA_VFS_COVER_BOUND_MS);
+    CHECK(atomic_load(&r.fired) && r.result == CHIMERA_VFS_OK,
+          "R is covered while the escalation is in flight");
+
+    /* A need beyond them still waits. */
+    cw_start(&env, &w1, CHIMERA_CLAIM_W, CHIMERA_VFS_COVER_UNBOUNDED);
+    CHECK(!atomic_load(&w1.fired), "W waits for the escalation");
+    CHECK(!atomic_load(&rw.fired), "R|W waits for the escalation");
+
+    arb_complete_deferred();
+    WAIT_FOR(env.evpl, atomic_load(&w1.fired) && atomic_load(&rw.fired),
+             "the waiters to be answered");
+    CHECK(w1.result == CHIMERA_VFS_OK && rw.result == CHIMERA_VFS_OK, "the grant covers them");
+    CHECK(file_bl_state(&env, &used, &token) == CHIMERA_VFS_BL_HELD &&
+          used == (CHIMERA_CLAIM_R | CHIMERA_CLAIM_W), "the token is held with R and W");
+    env_close(&env);
+} /* test_cover_wait_escalation_keeps_the_held_cover */
+
+struct deny_open {
+    struct chimera_vfs_claim           claim;
+    struct chimera_vfs_pending_acquire ticket;
+};
+
+static void
+deny_open_cb(
+    enum chimera_vfs_claim_result            result,
+    struct chimera_vfs_claim                *granted,
+    const struct chimera_vfs_claim_conflict *conflict,
+    void                                    *private_data)
+{
+} /* deny_open_cb */
+
+/* An escalation for a deny bit alone, with R and W held: a read need is covered,
+ * a write need (a wait, and a holding request) waits for the answer. */
+static void
+test_cover_wait_deny_escalation_lets_only_a_read_need_through(void)
+{
+    struct env                  env;
+    struct cw_result            rw = { 0 }, r = { 0 }, w = { 0 };
+    struct chimera_claim_owner  owner;
+    struct deny_open            open;
+    struct chimera_vfs_request *req;
+    uint64_t                    h;
+    uint8_t                     used;
+    uint64_t                    token;
+
+    fprintf(stderr, "\ntest_cover_wait_deny_escalation_lets_only_a_read_need_through\n");
+    arb_reset();
+    env_open(&env, CAPS_RECORD);
+    env.vfs->vfs_state->implicit_idle_ms = 3600 * 1000;
+    init_nfs_owner(&owner, 1, 101);
+
+    cw_start(&env, &rw, CHIMERA_CLAIM_R | CHIMERA_CLAIM_W, CHIMERA_VFS_COVER_UNBOUNDED);
+    WAIT_FOR(env.evpl, atomic_load(&rw.fired), "the R|W cover to answer");
+
+    /* An open that denies W adds a deny bit and no used bit. */
+    arb_defer_token_next();
+    memset(&open, 0, sizeof(open));
+    chimera_vfs_claim_init_nfs4_open(&open.claim, CHIMERA_CLAIM_R, CHIMERA_CLAIM_W, &owner);
+    chimera_vfs_claim_acquire(env.thread, env.vfs->vfs_state, env.file, &open.claim, &open.ticket,
+                              false, false, deny_open_cb, NULL, &open);
+    WAIT_FOR(env.evpl, arb_deferred != NULL, "the deny escalation to reach the backend");
+    CHECK(file_bl_state(&env, &used, &token) == CHIMERA_VFS_BL_ACQUIRING &&
+          token != 0 && used == (CHIMERA_CLAIM_R | CHIMERA_CLAIM_W),
+          "the token is escalating and still holds R and W");
+
+    cw_start(&env, &r, CHIMERA_CLAIM_R, CHIMERA_VFS_COVER_BOUND_MS);
+    CHECK(atomic_load(&r.fired) && r.result == CHIMERA_VFS_OK, "R is covered");
+
+    cw_start(&env, &w, CHIMERA_CLAIM_W, CHIMERA_VFS_COVER_UNBOUNDED);
+    CHECK(!atomic_load(&w.fired), "a W wait is parked");
+    h   = chimera_vfs_hash(env.fh, env.fh_len);
+    req = chimera_vfs_request_alloc_by_hash(env.thread, &env.cred, env.fh, env.fh_len, h);
+    CHECK(!CHIMERA_VFS_IS_ERR(req), "a request was allocated");
+    chimera_vfs_io_cover_acquire(req, env.fh, env.fh_len, h, CHIMERA_CLAIM_W, true,
+                                 CHIMERA_VFS_COVER_UNBOUNDED, cover_next_noop);
+    CHECK(req->io_cover_file == NULL, "a holding W request is parked");
+    evpl_mutex_lock(&env.file->lock);
+    CHECK(env.file->meta_w_inflight == 0, "and counts nothing in");
+    evpl_mutex_unlock(&env.file->lock);
+
+    arb_complete_deferred();
+    WAIT_FOR(env.evpl, atomic_load(&w.fired) && req->io_cover_file != NULL,
+             "both W needs to be covered after the answer");
+    CHECK(w.result == CHIMERA_VFS_OK, "the W wait is covered");
+    chimera_vfs_io_cover_release(req);
+    chimera_vfs_request_free(env.thread, req);
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &open.claim);
+    env_close(&env);
+} /* test_cover_wait_deny_escalation_lets_only_a_read_need_through */
+
+static void
+test_cover_wait_first_acquire_covers_nothing(void)
+{
+    struct env       env;
+    struct cw_result cw = { 0 };
+    uint8_t          used;
+    uint64_t         token;
+
+    fprintf(stderr, "\ntest_cover_wait_first_acquire_covers_nothing\n");
+    arb_reset();
+    env_open(&env, CAPS_RECORD);
+    env.vfs->vfs_state->implicit_idle_ms = 3600 * 1000;
+
+    arb_defer_token_next();
+    cw_start(&env, &cw, CHIMERA_CLAIM_R, CHIMERA_VFS_COVER_UNBOUNDED);
+    WAIT_FOR(env.evpl, arb_deferred != NULL, "the first acquire to reach the backend");
+    CHECK(file_bl_state(&env, &used, &token) == CHIMERA_VFS_BL_ACQUIRING && token == 0,
+          "a first acquire has no token yet");
+    CHECK(!atomic_load(&cw.fired), "nothing is covered before it completes");
+    arb_complete_deferred();
+    WAIT_FOR(env.evpl, atomic_load(&cw.fired), "the cover wait to answer");
+    CHECK(cw.result == CHIMERA_VFS_OK, "the grant covers it");
+    env_close(&env);
+} /* test_cover_wait_first_acquire_covers_nothing */
+
+static void
+test_cover_wait_refused_escalation_keeps_the_held_cover(void)
+{
+    struct env       env;
+    struct cw_result r = { 0 }, w = { 0 };
+    uint8_t          used;
+    uint64_t         token;
+
+    fprintf(stderr, "\ntest_cover_wait_refused_escalation_keeps_the_held_cover\n");
+    arb_reset();
+    env_open(&env, CAPS_RECORD);
+    env.vfs->vfs_state->implicit_idle_ms = 3600 * 1000;
+
+    cw_start(&env, &r, CHIMERA_CLAIM_R, CHIMERA_VFS_COVER_UNBOUNDED);
+    WAIT_FOR(env.evpl, atomic_load(&r.fired), "the read cover to answer");
+
+    arb_defer_token_next();
+    cw_start(&env, &w, CHIMERA_CLAIM_W, CHIMERA_VFS_COVER_UNBOUNDED);
+    WAIT_FOR(env.evpl, arb_deferred != NULL, "the escalation to reach the backend");
+
+    cw_start(&env, &r, CHIMERA_CLAIM_R, CHIMERA_VFS_COVER_BOUND_MS);
+    CHECK(atomic_load(&r.fired) && r.result == CHIMERA_VFS_OK,
+          "R is covered while the escalation is in flight");
+    CHECK(!atomic_load(&w.fired), "W waits");
+
+    arb_refuse_deferred();
+    WAIT_FOR(env.evpl, atomic_load(&w.fired), "the refusal to answer the W wait");
+    CHECK(w.result == CHIMERA_VFS_EACCES, "the W wait gets the refusal status");
+    CHECK(file_bl_state(&env, &used, &token) == CHIMERA_VFS_BL_HELD &&
+          used == CHIMERA_CLAIM_R && token != 0, "the token is held with R afterwards");
+    env_close(&env);
+} /* test_cover_wait_refused_escalation_keeps_the_held_cover */
+
 static void
 test_cover_wait_no_token_is_inline_and_free(void)
 {
@@ -6834,6 +7031,10 @@ main(
     test_a_refusal_after_a_waiters_bound_leaves_no_want();
     test_cover_wait_on_a_directory_is_inline_and_free();
     test_cover_wait_on_an_unknown_type_waits();
+    test_cover_wait_escalation_keeps_the_held_cover();
+    test_cover_wait_deny_escalation_lets_only_a_read_need_through();
+    test_cover_wait_first_acquire_covers_nothing();
+    test_cover_wait_refused_escalation_keeps_the_held_cover();
     test_cover_wait_no_token_is_inline_and_free();
     test_cover_wait_for_claim_covers_like_the_wait_with_a_handle();
     test_regular_file_getattr_takes_r_on_a_cold_file();
