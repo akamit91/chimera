@@ -3921,6 +3921,182 @@ check_meta_op(
     env_close(&a);
 } /* check_meta_op */
 
+/* A namespace operation, in the shape the NFSv4 server issues it, on a file
+ * whose read delegation is held by a client on this node.  The operation must
+ * wait for the holder instead of failing: no answer while the holder has not
+ * given the delegation back, one answer when it does, and one answer when the
+ * deadline revokes it. */
+#define CAPS_LOCAL_CACHE (CAPS_TOKEN & ~(uint64_t) CHIMERA_VFS_CAP_CLAIM_AGGREGATE)
+
+static int park_calls;
+
+static void
+park_remove_cb(
+    enum chimera_vfs_error    error_code,
+    struct chimera_vfs_attrs *pre_attr,
+    struct chimera_vfs_attrs *post_attr,
+    void                     *private_data)
+{
+    struct env *env = private_data;
+
+    env->status = error_code;
+    env->done   = 1;
+    park_calls++;
+} /* park_remove_cb */
+
+static void
+park_rename_cb(
+    enum chimera_vfs_error    error_code,
+    struct chimera_vfs_attrs *fromdir_pre,
+    struct chimera_vfs_attrs *fromdir_post,
+    struct chimera_vfs_attrs *todir_pre,
+    struct chimera_vfs_attrs *todir_post,
+    void                     *private_data)
+{
+    struct env *env = private_data;
+
+    env->status = error_code;
+    env->done   = 1;
+    park_calls++;
+} /* park_rename_cb */
+
+enum park_op {
+    PARK_REMOVE,
+    PARK_RENAME_SOURCE,
+    PARK_RENAME_OVER,
+};
+
+static void
+park_start(
+    struct env                     *e,
+    enum park_op                    op,
+    struct chimera_vfs_open_handle *dir)
+{
+    park_calls = 0;
+    e->done    = 0;
+    switch (op) {
+        case PARK_REMOVE:
+            /* The victim's FH is supplied and no recall flag is set. */
+            chimera_vfs_remove_at(e->thread, &e->cred, dir, "f", 1,
+                                  e->fh, e->fh_len, 0, 0, 0, NULL,
+                                  park_remove_cb, e);
+            break;
+        case PARK_RENAME_SOURCE:
+            chimera_vfs_rename_at(e->thread, &e->cred, e->dir_fh, e->dir_fh_len,
+                                  "f", 1, e->dir_fh, e->dir_fh_len, "f2", 2,
+                                  NULL, 0, CHIMERA_VFS_REMOVE_RECALL, 0, 0,
+                                  NULL, NULL, park_rename_cb, e);
+            break;
+        case PARK_RENAME_OVER:
+            chimera_vfs_rename_at(e->thread, &e->cred, e->dir_fh, e->dir_fh_len,
+                                  "g", 1, e->dir_fh, e->dir_fh_len, "f", 1,
+                                  NULL, 0, CHIMERA_VFS_REMOVE_RECALL, 0, 0,
+                                  NULL, NULL, park_rename_cb, e);
+            break;
+    } /* switch */
+} /* park_start */
+
+static void
+check_park(
+    enum park_op op,
+    bool         by_deadline,
+    const char  *name)
+{
+    struct env                      env;
+    struct chimera_claim_owner      c1;
+    struct chimera_vfs_claim        d1;
+    struct deleg_probe              probe;
+    struct chimera_vfs_open_handle *dir;
+    int                             i;
+
+    fprintf(stderr, "\n%s\n", name);
+    arb_reset();
+    env_open(&env, CAPS_LOCAL_CACHE);
+    env.vfs->caching_enabled = 1;
+    init_nfs_owner(&c1, 1, 0);
+    take_delegation_with_probe(&env, &d1, &c1, false, &probe);
+    dir = open_dir(&env);
+    if (op == PARK_RENAME_OVER) {
+        create_file(&env, dir, "g");
+    }
+
+    park_start(&env, op, dir);
+    WAIT_FOR(env.evpl, atomic_load(&probe.breaks) == 1,
+             "the delegation to be told to break");
+    for (i = 0; i < 50; i++) {
+        evpl_continue(env.evpl);
+    }
+    CHECK(!env.done && park_calls == 0,
+          "the operation waits: it is not answered while the holder keeps the delegation");
+    CHECK(atomic_load(&probe.breaks) == 1, "and the holder was told to break once");
+
+    if (by_deadline) {
+        force_the_deadline_past(&env, &d1);
+        chimera_vfs_state_reap_idle(env.vfs->vfs_state, 3600 * 1000);
+    } else {
+        chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &d1);
+    }
+    WAIT_FOR(env.evpl, env.done, "the waiting operation to complete");
+    for (i = 0; i < 50; i++) {
+        evpl_continue(env.evpl);
+    }
+    CHECK(env.status == CHIMERA_VFS_OK, "the operation went through");
+    CHECK(park_calls == 1, "and was answered exactly once");
+    if (by_deadline) {
+        CHECK(atomic_load(&probe.revokes) == 1 &&
+              d1.break_state == CHIMERA_CLAIM_BREAK_REVOKED,
+              "the holder that did not answer was revoked");
+        chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &d1);
+    } else {
+        CHECK(atomic_load(&probe.revokes) == 0,
+              "the holder that gave the delegation back was not revoked");
+    }
+    CHECK(park_calls == 1, "a late return does not answer it again");
+
+    chimera_vfs_release(env.thread, dir);
+    env_close(&env);
+} /* check_park */
+
+static void
+test_a_remove_waits_for_the_delegation_to_come_back(void)
+{
+    check_park(PARK_REMOVE, false, "test_a_remove_waits_for_the_delegation_to_come_back");
+} /* test_a_remove_waits_for_the_delegation_to_come_back */
+
+static void
+test_a_remove_waits_out_a_holder_that_never_answers(void)
+{
+    check_park(PARK_REMOVE, true, "test_a_remove_waits_out_a_holder_that_never_answers");
+} /* test_a_remove_waits_out_a_holder_that_never_answers */
+
+static void
+test_a_rename_waits_for_the_source_delegation_to_come_back(void)
+{
+    check_park(PARK_RENAME_SOURCE, false,
+               "test_a_rename_waits_for_the_source_delegation_to_come_back");
+} /* test_a_rename_waits_for_the_source_delegation_to_come_back */
+
+static void
+test_a_rename_waits_out_a_source_holder_that_never_answers(void)
+{
+    check_park(PARK_RENAME_SOURCE, true,
+               "test_a_rename_waits_out_a_source_holder_that_never_answers");
+} /* test_a_rename_waits_out_a_source_holder_that_never_answers */
+
+static void
+test_a_rename_waits_for_the_replaced_file_delegation_to_come_back(void)
+{
+    check_park(PARK_RENAME_OVER, false,
+               "test_a_rename_waits_for_the_replaced_file_delegation_to_come_back");
+} /* test_a_rename_waits_for_the_replaced_file_delegation_to_come_back */
+
+static void
+test_a_rename_waits_out_a_replaced_file_holder_that_never_answers(void)
+{
+    check_park(PARK_RENAME_OVER, true,
+               "test_a_rename_waits_out_a_replaced_file_holder_that_never_answers");
+} /* test_a_rename_waits_out_a_replaced_file_holder_that_never_answers */
+
 static void
 test_a_truncate_takes_w_and_releases_at_once(void)
 {
@@ -7099,6 +7275,13 @@ main(
     test_a_write_open_on_b_recalls_the_read_delegation_on_a_with_no_write();
     test_a_quiet_open_on_b_keeps_its_bit_past_idle_against_a_delegation_on_a();
     test_a_backend_without_a_token_pays_nothing_for_opens_and_ranges();
+
+    test_a_remove_waits_for_the_delegation_to_come_back();
+    test_a_remove_waits_out_a_holder_that_never_answers();
+    test_a_rename_waits_for_the_source_delegation_to_come_back();
+    test_a_rename_waits_out_a_source_holder_that_never_answers();
+    test_a_rename_waits_for_the_replaced_file_delegation_to_come_back();
+    test_a_rename_waits_out_a_replaced_file_holder_that_never_answers();
 
     fprintf(stderr, "All claim record tests passed!\n");
     return 0;

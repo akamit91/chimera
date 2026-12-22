@@ -229,8 +229,8 @@ _Static_assert(CHIMERA_VFS_OP_NUM <= 64,
 /* The caller wants the VFS to recall any cross-protocol caching holder on the
  * victim before the unlink.  When set (and caching is enabled and no child_fh
  * was supplied), the remove path resolves the name to its FH and drives a
- * synchronous recall.  Callers with their own recall scheme (e.g. NFSv4, which
- * breaks the delegation and returns NFS4ERR_DELAY) leave it clear. */
+ * synchronous recall.  NFSv4 rename sets it so the request waits for the
+ * delegation holders to return instead of failing with NFS4ERR_DELAY. */
 #define CHIMERA_VFS_REMOVE_RECALL               (1U << 2)
 /* The child_fh the caller supplies only identifies the victim (an inode-scoped
 * remove, chimera_vfs_remove_at_match_fh): the VFS recalls no caching holder
